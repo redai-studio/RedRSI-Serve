@@ -1,0 +1,14 @@
+{
+  "name": "multiturn_multimodal_agent_local_cache",
+  "shared_sys_lines": 1360,
+  "history_collapsed_rounds": 6,
+  "raw_tool_lines_turn2": 640,
+  "raw_tool_lines_turn3": 580,
+  "raw_tool_lines_turn4": 500,
+  "inter_turn_decode_tokens": 144,
+  "final_turn_decode_tokens": 64,
+  "session_turn_counts": [3, 4, 4, 3, 4, 5],
+  "session_arrival_offsets_sec": [0.0, 0.42, 0.84, 2.2, 2.62, 3.04],
+  "multimodal_session_indices": [0, 2, 4, 5],
+  "seed_shared_prefix_before_timed_window": true
+}

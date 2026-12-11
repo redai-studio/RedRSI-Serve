@@ -1,0 +1,14 @@
+[
+  {
+    "id": "example-gpu-cluster-01",
+    "label": "8xH800 \u00b7 SGLang Online",
+    "card": "8x NVIDIA H800 (80GB)",
+    "engine": "SGLang",
+    "model": "Qwen-27B",
+    "ip": "192.0.2.10",
+    "port": 22,
+    "user": "ubuntu",
+    "key": "~/.ssh/id_ed25519",
+    "run_dir": "./runs/latest"
+  }
+]

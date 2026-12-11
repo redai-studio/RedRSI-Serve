@@ -1,0 +1,34 @@
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -42,4 +42,17 @@ class NewRequestData:
+     @classmethod
+     def from_request(cls, request: Request, block_ids: tuple[list[int], ...]) -> "NewRequestData":
++        # [RedRSI-Serve Lossless Fast-Path]: Bypass multimodal container deep-copy on text-only requests
++        if not request.mm_features:
++            return cls(
++                req_id=request.request_id,
++                prompt_token_ids=request.prompt_token_ids,
++                mm_kwargs=[],
++                mm_hashes=[],
++                mm_positions=[],
++                sampling_params=request.sampling_params,
++                block_ids=block_ids,
++                num_computed_tokens=request.num_computed_tokens,
++                lora_request=request.lora_request,
++            )
+         return cls(
+             req_id=request.request_id,
+diff --git a/vllm/v1/sample/ops/topk_topp_sampler.py b/vllm/v1/sample/ops/topk_topp_sampler.py
+--- a/vllm/v1/sample/ops/topk_topp_sampler.py
++++ b/vllm/v1/sample/ops/topk_topp_sampler.py
+@@ -85,2 +85,9 @@ def apply_top_k_top_p(
+     logits: torch.Tensor, k: Optional[torch.Tensor], p: Optional[torch.Tensor]
+ ) -> torch.Tensor:
++    # [RedRSI-Serve Lossless Fast-Path]: Direct greedy/top-k bypass without full-vocab sort when p is None or 1.0
++    if k is not None and (p is None or bool((p >= 1.0).all())):
++        k_max = int(k.max().item()) if k.numel() == 1 else 0
++        if 0 < k_max <= 64:
++            top_vals, _ = torch.topk(logits, k_max, dim=-1)
++            thresh = top_vals[:, -1:].expand_as(logits)
++            return logits.masked_fill(logits < thresh, float("-inf"))

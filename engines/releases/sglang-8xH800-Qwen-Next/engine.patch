@@ -1,0 +1,174 @@
+diff -ruN -x .git -x __pycache__ -x '*.pyc' a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py	2026-11-13 16:18:08.234388457 +0000
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py	2026-11-14 20:48:59.998770653 +0000
+@@ -156,6 +156,7 @@
+             Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
++            Scale: T.float32,
+         ):
+             with T.Kernel(T.ceildiv(rows, block_q), threads=threads) as bx:
+                 q_shared = T.alloc_shared([block_q * heads, head_dim], dtype)
+@@ -189,9 +190,9 @@
+                         scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
+                     T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                     for qi, n in T.Parallel(block_q, block_n):
+-                        Logits[row_base + qi, start_min + ni * block_n + n] = reduced[
+-                            n, qi
+-                        ]
++                        Logits[row_base + qi, start_min + ni * block_n + n] = (
++                            reduced[n, qi] / Scale
++                        )
+ 
+         return kernel
+ 
+@@ -208,11 +209,19 @@
+         ):
+             with T.Kernel(rows, threads=threads) as bx:
+                 tx = T.thread_binding(0, threads, thread="threadIdx.x")
+-                for block in T.Pipelined(T.ceildiv(keys, block_k)):
+-                    for item in T.serial(block_k // threads):
+-                        column = block * block_k + item * threads + tx
+-                        if column < Starts[bx] or column >= Ends[bx]:
+-                            Logits[bx, column] = -T.infinity(T.float32)
++                # Enumerate only the invalid prefix and suffix. Clamp the
++                # window so empty/reversed/out-of-range intervals still mask
++                # the whole row, without duplicate or out-of-bounds stores.
++                prefix = T.min(T.max(Starts[bx], 0), keys)
++                suffix = T.max(prefix, T.min(T.max(Ends[bx], 0), keys))
++                invalid = prefix + keys - suffix
++                for step in T.serial(T.ceildiv(invalid, threads)):
++                    offset = step * threads + tx
++                    if offset < invalid:
++                        column = T.if_then_else(
++                            offset < prefix, offset, suffix + offset - prefix
++                        )
++                        Logits[bx, column] = -T.infinity(T.float32)
+ 
+         return kernel
+ 
+@@ -348,12 +357,12 @@
+         logits,
+         starts,
+         ends,
++        score_scale or math.sqrt(head_dim),
+     )
+     # A leading-dimension slice that retains every column is already
+     # contiguous, so do not copy this large matrix again when removing padding.
+     logits = logits[:rows]
+-    logits.div_(score_scale or math.sqrt(head_dim))
+     _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
+     return logits
+ 
+diff -ruN -x .git -x __pycache__ -x '*.pyc' a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+--- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py	2026-11-13 16:18:08.254387928 +0000
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py	2026-11-16 07:55:08.106083970 +0000
+@@ -12,6 +12,7 @@
+ 
+ import torch
+ import torch.nn.functional as F
++import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+@@ -128,6 +129,40 @@
+         )
+ 
+ 
++@triton.jit
++def _prefill_silu_quant_kernel(X, Ids, Q, S, ROWS: tl.constexpr,
++                              GROUPS: tl.constexpr, H: tl.constexpr):
++    g = tl.program_id(0) * 16 + tl.arange(0, 16)
++    row = g // GROUPS
++    col = (g % GROUPS)[:, None] * 128 + tl.arange(0, 128)[None, :]
++    ids = tl.load(Ids + row, row < ROWS, other=-1)
++    valid = (row < ROWS) & (ids >= 0)
++    if tl.sum(valid.to(tl.int32), 0) > 0:
++        gate = tl.load(X + row[:, None] * (2 * H) + col,
++                       valid[:, None], other=0).to(tl.float32)
++        up = tl.load(X + row[:, None] * (2 * H) + H + col,
++                     valid[:, None], other=0).to(tl.float32)
++        # Match the unfused activation's only BF16 rounding, after multiplication.
++        act = ((gate / (1.0 + tl.exp(-gate))) * up).to(tl.bfloat16).to(tl.float32)
++        amax = tl.maximum(tl.max(tl.abs(act), axis=1), 1.0e-10)
++        scale = amax * (1.0 / 448.0)
++        quant = tl.minimum(tl.maximum(act * (448.0 / amax[:, None]), -448.0), 448.0)
++        tl.store(Q + row[:, None] * H + col, quant.to(Q.dtype.element_ty), valid[:, None])
++        tl.store(S + g, scale, valid)
++
++
++def _prefill_silu_quant(x, topk_ids):
++    rows, width = x.shape
++    hidden = width // 2
++    q = torch.empty((rows, hidden), device=x.device, dtype=torch.float8_e4m3fn)
++    scales = torch.empty((rows, hidden // 128), device=x.device, dtype=torch.float32)
++    _prefill_silu_quant_kernel[(triton.cdiv(rows * (hidden // 128), 16),)](
++        x, topk_ids, q, scales, rows, hidden // 128, hidden,
++        num_warps=4, enable_fp_fusion=False,
++    )
++    return q, scales
++
++
+ def _activation_row_filter(
+     *,
+     down_moe_use_tma: bool,
+@@ -711,9 +746,22 @@
+         block_size_m=config["BLOCK_SIZE_M"],
+     )
+ 
++    fuse_prefill_quant = (
++        _is_cuda and not down_moe_use_tma and not fuse_swiglu_interleaved
++        and use_fp8_w8a8 and not use_int8_w8a8 and block_shape == [128, 128]
++        and activation == "silu" and is_gated and a2_scale is None
++        and gemm1_alpha is None and gemm1_limit is None and swiglu_limit is None
++        and hidden_states.dtype == torch.bfloat16 and 1024 <= num_tokens <= 16384
++        and N == 1280 and w1.shape[0] == 128 and w1.shape[2] == 2560
++        and topk == 10 and filter_expert and not hooks
++    )
+     # Activation function with multiplication
+-    if fuse_swiglu_interleaved:
++    if fuse_prefill_quant:
++        intermediate_cache2, a2_scale = _prefill_silu_quant(
++            intermediate_cache1.view(-1, N), topk_ids
++        )
++    elif fuse_swiglu_interleaved:
+         # silu(gate) * up was already applied by the up-GEMM epilogue.
+         pass
+     elif activation == "silu_rounded" and is_gated:
+diff -ruN -x .git -x __pycache__ -x '*.pyc' a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py	2026-11-13 16:18:08.274387399 +0000
++++ b/python/sglang/srt/managers/scheduler.py	2026-11-14 20:49:00.041769513 +0000
+@@ -1359,10 +1359,23 @@
+         if sizer.profile_and_fit():
+             self.dynamic_chunk_sizer = sizer
+ 
+-    def _should_defer_prefill(self) -> bool:
++    def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+         if self._prefill_decode_interval_remaining == 0:
+             return False
+ 
++        # Fill the first half of the request pool while there is a backlog.
++        # One decode between each small prefill batch delays the point at
++        # which the waiting requests can run together. Keep the normal
++        # prefill/decode cadence once the batch reaches half capacity. DP
++        # attention must retain its rank-synchronized cadence.
++        if (
++            not self.require_mlp_sync
++            and self.waiting_queue
++            and len(running_batch.reqs) < self.max_running_requests // 2
++        ):
++            self._prefill_decode_interval_remaining = 0
++            return False
++
+         self._prefill_decode_interval_remaining -= 1
+         return True
+ 
+@@ -3846,7 +3859,7 @@
+ 
+         if self.dllm_config is not None:
+             new_batch = self.get_new_batch_dllm(running_batch)
+-        elif self._should_defer_prefill():
++        elif self._should_defer_prefill(running_batch):
+             new_batch = None
+         else:
+             prefill_plan = self.get_new_batch_prefill(running_batch)

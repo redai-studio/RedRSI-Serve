@@ -1,0 +1,24 @@
+# Byte-compiled / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+
+# Local secrets, environment & cluster files (NEVER commit!)
+.env
+.redrsi.env
+.orsi.env
+.redrsi.clusters.json
+.orsi.clusters.json
+*.pem
+*.key
+
+# Runtime execution artifacts & JIT caches
+runs/
+.redrsi_jit_cache/
+.open_rsi_jit_cache/
+.DS_Store

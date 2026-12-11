@@ -1,0 +1,36 @@
+{
+  "policy_version": "v12.1-evidence-and-cost",
+  "steps": [
+    "profile",
+    "analyze",
+    "implement",
+    "apply",
+    "measure",
+    "decide"
+  ],
+  "coarse_to_fine_rules": [
+    "Rank hypotheses by measured bottleneck and expected benefit per total decision, queue, apply/recovery and evaluation time. Admission limits and client concurrency alone do not prove serialized waves; account for DP routing and continuous batching, and inspect actual scheduler traces.",
+    "Exploit demonstrated gains with new values or coupled changes while marginal returns remain plausible; explore other dimensions when evidence weakens. Orthogonality is a way to avoid simultaneous conflicts, not a requirement to abandon successful directions.",
+    "Use current-scenario TaskNotes and the tested ledger. Avoid exact repeated proposals under unchanged conditions. A failure rules out its measured configuration, not an entire knob, source file or optimization family. Temporary infrastructure failures are not negative performance evidence.",
+    "Ground hypotheses in live source, effective runtime settings and real hardware profiler evidence. Summed overlapping kernel times or different kernels/message sizes do not establish an achievable end-to-end saving. Validate the changed dispatch and the full workload.",
+    "Use resident operator experiments and CPU precompilation for discriminating tests when applicable. Cold deployment changes remain available when their expected gain justifies their measured cost; do not force a cheap ineffective knob just to avoid a restart.",
+    "Keep coupled source/configuration changes atomic and reviewable. Every rejected candidate restores the accepted state; every accepted optimization passes the frozen numerical and performance gates. Screening does not establish full end-task quality."
+  ],
+  "coupled_parameter_guards": [
+    {
+      "when_key": "max_running_requests",
+      "rationale": "Before increasing admission, inspect memory capacity and actual per-replica graph coverage. Client concurrency is not a mandatory target, and graph configuration does not prove replay."
+    },
+    {
+      "when_key": "backend_dispatch",
+      "rationale": "Inspect the installed config resolver and instantiated implementation. Enable flags, backend selectors and parallelism constraints vary by version and vendor; no generic backend pairing is required."
+    }
+  ],
+  "boundary_warnings": [
+    "Without an active all-to-all backend, ep_size must be 1 or divide/equal tp_size according to the engine's ServerArgs validation; check actual ServerArgs/config rules via read_file_range before changing parallel flags.",
+    "Never blindly assume speculative algorithms, DP attention, or custom backends work on an unseen model architecture: inspect the model's source file and config.json via read_file_range / quantization_factory_branches first.",
+    "Match accelerator vendor strictly to the detected accelerator_profile (NVIDIA CUDA sm_80/sm_89/sm_90 vs Huawei Ascend NPU 910B/910C/950DT vs AMD ROCm): never propose foreign-vendor backends.",
+    "In static-graphed Decode (CUDA Graph / ACL Graph), pure Python attribute/env caching inside graphed model forward methods executes 0 times during replay; for model layers reduce actual device kernel launches or HBM traffic, and for host Python overhead target out-of-graph scheduler/batch/sampler files.",
+    "In @triton.jit kernels, tl.arange(0, BLOCK) MUST use a power-of-two BLOCK (e.g. triton.next_power_of_2(N) + mask), and reductions/exp/sigmoid must upcast to tl.float32 to preserve lossless accuracy."
+  ]
+}

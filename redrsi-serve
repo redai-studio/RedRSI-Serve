@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# RedRSI-Serve: One-Click Multi-Agent Serving Optimization Entrypoint
+# Usage:
+#   ./redrsi-serve doctor [--model /path/to/model] [--json]
+#   ./redrsi-serve start --model /path/to/model [--engine-src auto]
+#   ./redrsi-serve tui [--lang en|zh] [--once]
+#   ./redrsi-serve web [--port 8899] [--lang en|zh]
+#   ./redrsi-serve demo [--lang en|zh] [--web] [--once]
+#   ./redrsi-serve prepare-engine --backend sglang --target ./workspace/sglang-hotswap
+#   ./redrsi-serve evolve [--run-dir runs/latest]
+#   ./redrsi-serve stop
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -f "${HOME}/.redrsi.env" ]]; then
+  set -a && source "${HOME}/.redrsi.env" && set +a
+fi
+if [[ -f "${ROOT_DIR}/.redrsi.env" ]]; then
+  set -a && source "${ROOT_DIR}/.redrsi.env" && set +a
+fi
+if [[ -f "${PWD}/.redrsi.env" && "${PWD}" != "${ROOT_DIR}" ]]; then
+  set -a && source "${PWD}/.redrsi.env" && set +a
+fi
+
+if [[ -r /proc/1/environ && -d /usr/local/Ascend ]]; then
+  while IFS= read -r -d '' _kv; do
+    case "$_kv" in
+      ASCEND_*=*|ATB_*=*|NPU_*=*|HCCL_*=*|LCCL_*=*|TOOLCHAIN_*=*|SOC_VERSION=*|POD_IP=*|TASK_QUEUE_ENABLE=*)
+        _k="${_kv%%=*}"
+        if [[ "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -z "${!_k:-}" ]]; then
+          export "$_kv"
+        fi
+        ;;
+      LD_LIBRARY_PATH=*|PYTHONPATH=*)
+        _k="${_kv%%=*}"
+        _v="${_kv#*=}"
+        if [[ -n "$_v" && ":${!_k:-}:" != *":${_v}:"* ]]; then
+          export "${_k}=${_v}${!_k:+:${!_k}}"
+        fi
+        ;;
+      PATH=*)
+        _v="${_kv#*=}"
+        if [[ -n "$_v" && ":${PATH}:" != *":/usr/local/Ascend/"* ]]; then
+          export PATH="${_v}:${PATH}"
+        fi
+        ;;
+    esac
+  done < /proc/1/environ
+  for _ir_bin in /usr/local/Ascend/cann*/tools/bishengir/bin /usr/local/Ascend/ascend-toolkit/latest/tools/bishengir/bin; do
+    if [[ -d "$_ir_bin" && ":${PATH}:" != *":${_ir_bin}:"* ]]; then
+      export PATH="${_ir_bin}:${PATH}"
+    fi
+  done
+fi
+
+PY_BIN=""
+ASCEND_PY="$(ls /usr/local/python3.*/bin/python3 2>/dev/null | head -n1 || true)"
+for cand in \
+  "${REDRSI_PYTHON:-}" \
+  "${OPEN_RSI_PYTHON:-}" \
+  "/opt/sglang/bin/python" \
+  "/opt/vllm/bin/python" \
+  "/opt/conda/bin/python" \
+  "${ASCEND_PY}" \
+  "/root/miniconda3/bin/python" \
+  "$(command -v python3 2>/dev/null || true)" \
+  "/usr/bin/python3"; do
+  if [[ -n "$cand" && -x "$cand" ]]; then
+    PY_BIN="$cand"
+    break
+  fi
+done
+
+if [[ -z "$PY_BIN" ]]; then
+  echo "Error: python3 (>= 3.9) not found in current environment." >&2
+  exit 1
+fi
+
+export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "$PY_BIN" -u -m redrsi_serve.run "$@"

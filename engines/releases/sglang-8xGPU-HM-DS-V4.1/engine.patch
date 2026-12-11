@@ -1,0 +1,613 @@
+diff --git a/python/sglang/srt/distributed/device_communicators/pynccl.py b/python/sglang/srt/distributed/device_communicators/pynccl.py
+index 46aef5b..94d681f 100644
+--- a/python/sglang/srt/distributed/device_communicators/pynccl.py
++++ b/python/sglang/srt/distributed/device_communicators/pynccl.py
+@@ -211,9 +211,16 @@ class PyNcclCommunicator:
+ 
+             self.nccl.ncclGroupStart()
+             for root, split_size in enumerate(sizes):
++                if split_size == 0:
++                    continue
+                 dst_slice = output_tensor[split_offset : split_offset + split_size]
++                send_ptr = (
++                    input_tensor.data_ptr()
++                    if root == self.rank
++                    else dst_slice.data_ptr()
++                )
+                 self.nccl.ncclBroadcast(
+-                    buffer_type(input_tensor.data_ptr()),
++                    buffer_type(send_ptr),
+                     buffer_type(dst_slice.data_ptr()),
+                     dst_slice.numel(),
+                     ncclDataTypeEnum.from_torch(input_tensor.dtype),
+@@ -255,11 +262,17 @@ class PyNcclCommunicator:
+             split_offset = 0
+             self.nccl.ncclGroupStart()
+             for root, split_size in enumerate(sizes):
++                if split_size == 0:
++                    continue
+                 chunk = input_tensor[split_offset : split_offset + split_size, ...]
+-
++                recv_ptr = (
++                    output_tensor.data_ptr()
++                    if root == self.rank
++                    else chunk.data_ptr()
++                )
+                 self.nccl.ncclReduce(
+                     buffer_type(chunk.data_ptr()),
+-                    buffer_type(output_tensor.data_ptr()),
++                    buffer_type(recv_ptr),
+                     chunk.numel(),
+                     ncclDataTypeEnum.from_torch(input_tensor.dtype),
+                     ncclRedOpTypeEnum.from_torch(op),
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+index 4524b21..cd301ca 100644
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -1279,6 +1279,8 @@ class GroupCoordinator:
+                 assert len(sizes) == world_size
+                 assert input_.shape[0] == sum(sizes)
+                 chunk_size = sizes[self.rank_in_group]
++                if all(s == chunk_size for s in sizes):
++                    sizes = None
+             else:
+                 assert input_.shape[0] % world_size == 0
+                 chunk_size = input_.shape[0] // world_size
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 7165a5c..80f94fc 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -1790,6 +1790,7 @@ async def continue_generation(
+ ##### OpenAI-compatible API endpoints #####
+ 
+ 
++@app.post("/completions", dependencies=[Depends(validate_json_request)], include_in_schema=False)
+ @app.post("/v1/completions", dependencies=[Depends(validate_json_request)])
+ async def openai_v1_completions(request: CompletionRequest, raw_request: Request):
+     """OpenAI-compatible text completion endpoint."""
+@@ -1800,6 +1801,7 @@ async def openai_v1_completions(request: CompletionRequest, raw_request: Request
+     )
+ 
+ 
++@app.post("/chat/completions", dependencies=[Depends(validate_json_request)], include_in_schema=False)
+ @app.post("/v1/chat/completions", dependencies=[Depends(validate_json_request)])
+ async def openai_v1_chat_completions(
+     request: ChatCompletionRequest, raw_request: Request
+@@ -1923,6 +1925,7 @@ async def openai_v1_realtime_transcription(ws: WebSocket):
+     await ws.app.state.openai_serving_transcription.handle_websocket(ws)
+ 
+ 
++@app.get("/models", response_class=ORJSONResponse, include_in_schema=False)
+ @app.get("/v1/models", response_class=ORJSONResponse)
+ async def available_models():
+     """Show available models. OpenAI-compatible endpoint."""
+diff --git a/python/sglang/srt/entrypoints/openai/dsv41_segment_cache.py b/python/sglang/srt/entrypoints/openai/dsv41_segment_cache.py
+new file mode 100644
+index 0000000..b9b5380
+--- /dev/null
++++ b/python/sglang/srt/entrypoints/openai/dsv41_segment_cache.py
+@@ -0,0 +1,84 @@
++"""Exact BPE-safe incremental segment tokenizer cache for DeepSeek-V4.1 multi-turn agentic serving.
++
++DeepSeek-V4.1's fast tokenizer splits independently at special added tokens
++(`<｜System｜>`, `<｜User｜>`, `<｜Assistant｜>`, `<｜end▁of▁sentence｜>`), and
++`tokenizer.encode("")` adds no automatic BOS/EOS tokens (`add_special_tokens=False`
++matches `encode()` bit-for-bit). Splitting a rendered V4.1 prompt right before the
++first `<｜User｜>` token (isolating the static system+tools schema block) and right
++after every `<｜end▁of▁sentence｜>` token (isolating each completed historical turn)
++guarantees 100% bit-for-bit identical token IDs to full-string `tokenizer.encode()`
++while turning O(N) re-tokenization across multi-turn agentic sessions into O(delta).
++"""
++
++from __future__ import annotations
++
++from collections import OrderedDict
++from typing import Any, List, Tuple
++
++from sglang.srt.entrypoints.openai import encoding_dsv41
++
++
++class DSV41SegmentTokenCache:
++    def __init__(self, max_entries: int = 8192, max_segment_chars: int = 262144) -> None:
++        self.max_entries = max_entries
++        self.max_segment_chars = max_segment_chars
++        self._cache: OrderedDict[str, Tuple[int, ...]] = OrderedDict()
++        self._eos = encoding_dsv41.eos_token
++        self._user = encoding_dsv41.USER_SP_TOKEN
++
++    def encode(self, tokenizer: Any, text: str) -> List[int]:
++        if not text:
++            return []
++        eos = self._eos
++        user = self._user
++        eos_len = len(eos)
++
++        segments: List[str] = []
++        pos = 0
++        u0 = text.find(user)
++        if u0 > 0:
++            segments.append(text[:u0])
++            pos = u0
++
++        while True:
++            idx = text.find(eos, pos)
++            if idx == -1:
++                if pos < len(text):
++                    segments.append(text[pos:])
++                break
++            end = idx + eos_len
++            segments.append(text[pos:end])
++            pos = end
++
++        if len(segments) <= 1:
++            seg = segments[0] if segments else text
++            hit = self._cache.get(seg)
++            if hit is not None:
++                self._cache.move_to_end(seg)
++                return list(hit)
++            ids_list = tokenizer.encode(seg, add_special_tokens=False)
++            if len(seg) <= self.max_segment_chars:
++                self._cache[seg] = tuple(ids_list)
++                if len(self._cache) > self.max_entries:
++                    self._cache.popitem(last=False)
++            return ids_list
++
++        out: List[int] = []
++        cache = self._cache
++        max_entries = self.max_entries
++        max_chars = self.max_segment_chars
++        for seg in segments:
++            if not seg:
++                continue
++            hit = cache.get(seg)
++            if hit is not None:
++                cache.move_to_end(seg)
++                out.extend(hit)
++            else:
++                ids = tuple(tokenizer.encode(seg, add_special_tokens=False))
++                if len(seg) <= max_chars:
++                    cache[seg] = ids
++                    if len(cache) > max_entries:
++                        cache.popitem(last=False)
++                out.extend(ids)
++        return out
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 3bb5af6..9b5fee2 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -1070,9 +1070,20 @@ class ChatCompletionRequest(PDRoutingFields):
+             if enabled:
+                 thinking = True
+ 
++        t_param = values.get("thinking")
++        if isinstance(t_param, dict):
++            t_type = t_param.get("type")
++            if t_type == "disabled":
++                thinking = False
++            elif t_type == "enabled":
++                thinking = True
++        elif isinstance(t_param, bool):
++            thinking = t_param
++
+         effort = values.get("reasoning_effort")
+         if effort is not None:
+-            thinking = effort != "none"
++            if thinking is not False:
++                thinking = effort != "none"
+ 
+         if thinking is not None:
+             ctk = values.get("chat_template_kwargs")
+diff --git a/python/sglang/srt/entrypoints/openai/serving_base.py b/python/sglang/srt/entrypoints/openai/serving_base.py
+index 04dfe2c..a873447 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_base.py
++++ b/python/sglang/srt/entrypoints/openai/serving_base.py
+@@ -259,7 +259,12 @@ class OpenAIServingBase(ABC):
+     def extract_routing_key(self, raw_request):
+         if raw_request is None:
+             return None
+-        return raw_request.headers.get("x-smg-routing-key")
++        headers = raw_request.headers
++        return (
++            headers.get("x-smg-routing-key")
++            or headers.get("x-correlation-id")
++            or headers.get("x-session-id")
++        )
+ 
+     def extract_routed_dp_rank_from_header(
+         self, raw_request: Request, body_routed_dp_rank: Optional[int] = None
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 4b361f2..45d7066 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -379,6 +379,13 @@ class OpenAIServingChat(OpenAIServingBase):
+         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
+             OrderedDict()
+         )
++        self._dsv41_segment_cache = None
++        if self.chat_encoding_spec == "dsv41" and not self._tokenizer_auto_adds_specials:
++            from sglang.srt.entrypoints.openai.dsv41_segment_cache import (
++                DSV41SegmentTokenCache,
++            )
++
++            self._dsv41_segment_cache = DSV41SegmentTokenCache()
+ 
+     def _probe_prompt_text_round_trip(self) -> bool:
+         """Does rendering the chat template to text and re-encoding lose anything?
+@@ -1669,7 +1676,13 @@ class OpenAIServingChat(OpenAIServingBase):
+                             self.tokenizer_manager.image_token_id
+                         ),
+                     )
+-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
++                    prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
++                elif self._dsv41_segment_cache is not None:
++                    prompt_ids = self._dsv41_segment_cache.encode(
++                        self.tokenizer_manager.tokenizer, real_input
++                    )
++                else:
++                    prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+             else:
+                 real_input = encoding_dsv32.encode_messages(
+                     messages, thinking_mode=thinking_mode
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 77b16ef..dedcfc1 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -890,7 +890,8 @@ class Envs:
+     # MAX_LEN DP-MoE combine. Default ON for ROCm/HIP (uses the aiter custom
+     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
+     # explicitly to force on/off on any platform.
+-    SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
++    SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(True)
++    SGLANG_DP_PREFIX_STICKY_ROUTING = EnvBool(True)
+     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
+     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
+     # halves the gathered hidden-state bytes over NCCL; the combine
+@@ -1902,7 +1903,7 @@ class Envs:
+     SGLANG_RUST_SERVER = EnvBool(False)
+     # Build a missing Rust extension from source (auto), require a bundled or
+     # cached extension (never), or rebuild the local cache entry (force).
+-    SGLANG_RUST_BUILD_MODE = EnvStr("auto")
++    SGLANG_RUST_BUILD_MODE = EnvStr("never")
+     # Most batched requests one /generate HTTP call may expand into.
+     SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ = EnvInt(4096)
+ 
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend.py b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+index 32e34d2..e3caa7f 100644
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+@@ -3528,6 +3528,9 @@ class DeepseekV4AttnBackend(
+             positions=pos,
+             req_rows=req,
+             req_pool_indices=forward_batch.req_pool_indices,
++            req_pool_indices_cpu=_as_int_list(
++                getattr(forward_batch, "req_pool_indices_cpu", None)
++            ),
+             kv_page_table=core.page_table,
+             seq_lens_cpu=_as_int_list(forward_batch.seq_lens_cpu),
+             rows_per_request=rows_per_request,
+diff --git a/python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py b/python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py
+index 7a32a5a..499c683 100644
+--- a/python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py
++++ b/python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py
+@@ -283,9 +283,16 @@ class DeepseekV41Indexer(nn.Module):
+         return self.head_weights_raw(x) * self.head_weight_scale
+ 
+     def scores(
+-        self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
++        self,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        weights: torch.Tensor,
++        lens: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        """q [t, H, d], k [n, d], weights [t, H] -> [t, n], summed over all heads."""
++        """q [t, H, d], k [n, d], weights [t, H] -> [t, n] fp32, summed over all heads."""
++        from sglang.srt.layers.attention.dsv4.v41_indexer.relu_head_sum import (
++            relu_head_sum,
++        )
++
+         s = torch.einsum("bhd,nd->bhn", q, k)
+-        s = (s.relu() * weights.unsqueeze(-1)).sum(dim=1)
+-        return s.float()
++        return relu_head_sum(s, weights, lens=lens)
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/relu_head_sum.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/relu_head_sum.py
+new file mode 100644
+index 0000000..47a0e2c
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/relu_head_sum.py
+@@ -0,0 +1,81 @@
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _relu_head_sum_kernel(
++    s_ptr,
++    w_ptr,
++    lens_ptr,
++    out_ptr,
++    n_cols,
++    n_heads,
++    stride_sb,
++    stride_sh,
++    HAS_LENS: tl.constexpr,
++    FIXED_HEADS: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """out[row, col] = sum_h weights[row, h] * relu(s[row, h, col]), -inf if col >= lens[row]."""
++    row = tl.program_id(0).to(tl.int64)
++    block = tl.program_id(1)
++    col_start = block * BLOCK
++    cols = col_start + tl.arange(0, BLOCK)
++    mask = cols < n_cols
++
++    if HAS_LENS:
++        row_len = tl.load(lens_ptr + row)
++        if col_start >= row_len:
++            tl.store(out_ptr + row * n_cols + cols, float("-inf"), mask=mask)
++            return
++
++    acc = tl.zeros((BLOCK,), dtype=tl.float32)
++    base = s_ptr + row * stride_sb + cols
++    w_row = w_ptr + row * n_heads
++    if FIXED_HEADS > 0:
++        for h in tl.static_range(0, FIXED_HEADS):
++            value = tl.load(base + h * stride_sh, mask=mask, other=0.0).to(tl.float32)
++            weight = tl.load(w_row + h).to(tl.float32)
++            acc += tl.maximum(value, 0.0) * weight
++    else:
++        for h in range(n_heads):
++            value = tl.load(base + h * stride_sh, mask=mask, other=0.0).to(tl.float32)
++            weight = tl.load(w_row + h).to(tl.float32)
++            acc += tl.maximum(value, 0.0) * weight
++
++    if HAS_LENS:
++        acc = tl.where(cols < row_len, acc, float("-inf"))
++
++    tl.store(out_ptr + row * n_cols + cols, acc, mask=mask)
++
++
++def relu_head_sum(
++    scores: torch.Tensor,
++    weights: torch.Tensor,
++    lens: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Fused relu + head-weighted FP32 sum (+ optional causal -inf mask) over [rows, heads, cols]."""
++    rows, heads, cols = scores.shape
++    out = torch.empty((rows, cols), dtype=torch.float32, device=scores.device)
++    if rows == 0 or cols == 0:
++        return out
++    grid = (rows, triton.cdiv(cols, 256))
++    _relu_head_sum_kernel[grid](
++        scores,
++        weights,
++        lens if lens is not None else scores,
++        out,
++        cols,
++        heads,
++        scores.stride(0),
++        scores.stride(1),
++        HAS_LENS=lens is not None,
++        FIXED_HEADS=32 if heads == 32 else 0,
++        BLOCK=256,
++    )
++    return out
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
+index ea90f9a..ebd05cc 100644
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py
+@@ -278,6 +278,54 @@ class DecodeScores(msgspec.Struct, frozen=True):
+     scores: torch.Tensor  # [bs, lmax]
+ 
+ 
++def _host_prefill_groups(inputs: PrefillInputs, num_rows: int):
++    """Per-request ``(req_to_token row, row start, row end, visible lc)`` groups.
++
++    Uses the batch's host-side request mirrors only, so the eager torch indexer
++    does not have to drain the GPU stream once per request. ``visible lc`` is
++    the number of compressed positions the request's newest row can see,
++    ``seq_lens_cpu // compress_ratio``, which equals the device-side
++    ``((positions + 1) // ratio).max()`` for both a full extend chunk and the
++    bounded-replay tail. Returns None when the host mirrors are missing or not
++    aligned with the row layout, and the caller falls back to the device path.
++    """
++    rows_per_request = inputs.rows_per_request
++    seq_lens_cpu = inputs.seq_lens_cpu
++    req_pool_indices_cpu = inputs.req_pool_indices_cpu
++    if (
++        rows_per_request is None
++        or seq_lens_cpu is None
++        or req_pool_indices_cpu is None
++    ):
++        return None
++    nreq = len(rows_per_request)
++    if (
++        nreq == 0
++        or len(seq_lens_cpu) != nreq
++        or len(req_pool_indices_cpu) != nreq
++        or sum(int(n) for n in rows_per_request) != num_rows
++    ):
++        return None
++    ratio = inputs.compress_ratio
++    groups = []
++    start = 0
++    for i, rows in enumerate(rows_per_request):
++        rows = int(rows)
++        end = start + rows
++        groups.append(
++            (int(req_pool_indices_cpu[i]), start, end, int(seq_lens_cpu[i]) // ratio)
++        )
++        start = end
++    return groups
++
++
++def _device_prefill_groups(req: torch.Tensor, compress_lens: torch.Tensor):
++    """Fallback row grouping with one host sync per request (no host mirrors)."""
++    for r in torch.unique_consecutive(req).tolist():
++        tok = (req == r).nonzero().squeeze(1)
++        yield r, tok, int(compress_lens[tok].max().item())
++
++
+ def prefill_requests(
+     *,
+     inputs: PrefillInputs,
+@@ -296,12 +344,18 @@ def prefill_requests(
+     # A compressed position is visible once the query has passed its last token.
+     compress_lens = (pos + 1) // ratio
+     topk = indexer.index_topk
+-    for r in torch.unique_consecutive(req).tolist():
+-        tok = (req == r).nonzero().squeeze(1)
+-        lens = compress_lens[tok]
+-        lc = int(lens.max().item())
+-        if lc == 0:
++    host_groups = _host_prefill_groups(inputs, pos.numel())
++    if host_groups is not None:
++        pending = (
++            (r, torch.arange(start, end, device=pos.device), lc)
++            for r, start, end, lc in host_groups
++        )
++    else:
++        pending = _device_prefill_groups(req, compress_lens)
++    for r, tok, lc in pending:
++        if lc == 0 or tok.numel() == 0:
+             continue
++        lens = compress_lens[tok]
+         j = torch.arange(lc, device=pos.device)
+         slots = req_to_token[r, j * ratio].to(torch.int64) // ratio
+         # Dequantize only this request's visible K rows; the table is pool-sized.
+@@ -331,8 +385,7 @@ def _score_chunks(
+     for start in range(0, request.tok.numel(), rows_per_chunk):
+         rows = slice(start, start + rows_per_chunk)
+         tok_c, lens_c = request.tok[rows], request.lens[rows]
+-        s = indexer.scores(q[tok_c], index_k, weights[tok_c])
+-        s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
++        s = indexer.scores(q[tok_c], index_k, weights[tok_c], lens=lens_c)
+         yield ChunkScores(rows=rows, tok=tok_c, lens=lens_c, scores=s)
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py b/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
+index 7800b36..5be48a4 100644
+--- a/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
++++ b/python/sglang/srt/layers/attention/dsv4/v41_indexer/types.py
+@@ -61,6 +61,10 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
+     # None when this forward's attention reads only the positions (sparse prefill).
+     out_raw_indices: torch.Tensor
+     out_page_indices: Optional[torch.Tensor]
++    # Host mirror of req_pool_indices, aligned with rows_per_request and
++    # seq_lens_cpu. The eager torch indexer groups rows on the host with it,
++    # avoiding a device sync per indexer layer.
++    req_pool_indices_cpu: Optional[List[int]] = None
+ 
+     def reset_outputs(self) -> None:
+         self.out_raw_indices.fill_(-1)
+diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
+index 3a5f46a..e20906a 100644
+--- a/python/sglang/srt/layers/dp_attention.py
++++ b/python/sglang/srt/layers/dp_attention.py
+@@ -713,7 +713,7 @@ def _dp_gather_via_all_gather(
+ # rank to max_len (all_gather) or all-reducing a sum_len zero-buffer (all_reduce),
+ # gather exactly sum(per-rank tokens) via all_gatherv. Env-gated; only the simple
+ # tp_size==attn_dp_size (attn_tp_size==1) case is supported for now (e.g. tp8, attn_dp8).
+-_USE_DP_GATHERV = get_bool_env_var("SGLANG_DP_USE_GATHERV")
++_USE_DP_GATHERV = get_bool_env_var("SGLANG_DP_USE_GATHERV", "true")
+ 
+ _DP_GATHER_FP8_GROUP = 128
+ # Grow-only gathered fp8 payload / scales buffers, keyed by device.
+diff --git a/python/sglang/srt/managers/data_parallel_controller.py b/python/sglang/srt/managers/data_parallel_controller.py
+index dc948a1..b0c7290 100644
+--- a/python/sglang/srt/managers/data_parallel_controller.py
++++ b/python/sglang/srt/managers/data_parallel_controller.py
+@@ -178,9 +178,13 @@ class DataParallelController:
+             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+         }
+         self.dispatching = dispatch_lookup[self.load_balance_method]
+-        self.refresh_load_budget_on_dispatch = self.load_balance_method in (
+-            LoadBalanceMethod.TOTAL_REQUESTS,
+-            LoadBalanceMethod.TOTAL_TOKENS,
++        self.refresh_load_budget_on_dispatch = (
++            self.load_balance_method
++            in (
++                LoadBalanceMethod.TOTAL_REQUESTS,
++                LoadBalanceMethod.TOTAL_TOKENS,
++            )
++            or envs.SGLANG_DP_PREFIX_STICKY_ROUTING.get()
+         )
+ 
+         self.launch_dp_size: int = get_parallel().num_dp_ranks
+@@ -784,6 +788,59 @@ class DataParallelController:
+         logger.debug(f"Choose worker {slot} for health check")
+         sock_send(self.workers[slot], req)
+ 
++    def _prefix_sticky_dp_rank(self, req: Req) -> int | None:
++        active = self._active_workers
++        n_active = len(active)
++        if n_active <= 1:
++            return None
++        key_bytes = None
++        rk = getattr(req, "routing_key", None) or getattr(req, "session_id", None)
++        if rk:
++            key_bytes = rk.encode("utf-8", errors="ignore")
++        else:
++            ids = getattr(req, "input_ids", None)
++            if ids is not None and len(ids) >= 64:
++                # Anchor on first <｜User｜> token (128803 in DSV4.1) so sessions sharing a 5k+ token
++                # system+tool prefix hash by their unique initial user task while remaining 100%
++                # invariant across all subsequent multi-turn extensions!
++                scan_end = min(len(ids), 16384)
++                u_pos = -1
++                for idx_i in range(scan_end):
++                    if ids[idx_i] == 128803:
++                        u_pos = idx_i
++                        break
++                start = (u_pos + 1) if u_pos >= 0 else min(64, len(ids) // 2)
++                end = min(len(ids), start + 256)
++                if end > start:
++                    slice_ids = ids[start:end]
++                    key_bytes = (
++                        slice_ids.tobytes()
++                        if hasattr(slice_ids, "tobytes")
++                        else b"".join(int(x).to_bytes(4, "little", signed=False) for x in slice_ids)
++                    )
++        if not key_bytes:
++            return None
++        import zlib
++
++        h = zlib.crc32(key_bytes)
++        primary = active[h % n_active]
++        if not self.status[primary] or self.workers[primary] is None:
++            return None
++        # Bounded-load guard: if load tracking is active and primary has >= 6 more active requests
++        # than the least-loaded rank, spill to secondary hash candidate if much lighter.
++        if self.refresh_load_budget_on_dispatch:
++            reqs = self.dp_budget.total_requests
++            min_r = min(reqs[i] for i in active)
++            if reqs[primary] > min_r + 6:
++                secondary = active[((h >> 16) ^ 0x9E3779B9) % n_active]
++                if self.status[secondary] and reqs[secondary] + 2 < reqs[primary]:
++                    primary = secondary
++            self.dp_budget.total_requests[primary] += 1
++            ids = getattr(req, "input_ids", None)
++            if ids is not None:
++                self.dp_budget.total_tokens[primary] += len(ids)
++        return primary
++
+     def maybe_external_dp_rank_routing(self, req: Req):
+         if req.routed_dp_rank is not None:
+             rank = req.routed_dp_rank
+@@ -797,6 +854,11 @@ class DataParallelController:
+             logger.debug(f"Direct routing to DP rank {rank}")
+             sock_send(self.workers[rank], req)
+             return True
++        if envs.SGLANG_DP_PREFIX_STICKY_ROUTING.get():
++            sticky_rank = self._prefix_sticky_dp_rank(req)
++            if sticky_rank is not None:
++                sock_send(self.workers[sticky_rank], req)
++                return True
+         return False
+ 
+     def round_robin_scheduler(self, req: Req):

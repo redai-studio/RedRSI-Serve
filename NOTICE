@@ -1,0 +1,41 @@
+RedRSI-Serve
+Copyright 2026 RedRSI Team
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+================================================================================
+Third-Party Derivative Patch & Interoperability Attribution Notices
+(Pursuant to Apache License 2.0, Section 4)
+================================================================================
+
+1. Core Control Plane (`redrsi_serve/`, `skills/`, `tests/`)
+   - 100% original code relying solely on the Python (>= 3.9) Standard Library
+     (PSF License Agreement). No third-party binaries, container layers, hardware
+     vendor SDKs (CUDA / CANN), or model weights are bundled in this repository.
+
+2. Open-Source Engine Patch Bundles (`engines/hotswap-runtime/`, `engines/releases/`)
+   This repository distributes source-form unified diff files (`*.patch`) and
+   chat-template adaptations intended to be applied by the user onto official
+   public upstream repositories. Pursuant to Section 4 of the Apache License 2.0,
+   we retain the following upstream attributions for patch context and modified files:
+
+   * SGLang (https://github.com/sgl-project/sglang)
+     Copyright 2023-2026 SGLang Team.
+     Licensed under the Apache License, Version 2.0.
+     (TileLang kernel snippets within SGLang QSA layers carry MIT License attributions.)
+
+   * vLLM (https://github.com/vllm-project/vllm)
+     Copyright contributors to the vLLM project.
+     Licensed under the Apache License, Version 2.0.
+
+   * vLLM-Ascend (https://github.com/vllm-project/vllm-ascend)
+     Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+     Copyright contributors to the vLLM project.
+     Licensed under the Apache License, Version 2.0.
+
+   * Qwen Chat Template (`prefix_stable_chat_template.jinja`)
+     Adapted from the Qwen model family tokenizer chat template
+     (Copyright Alibaba Cloud, licensed under the Apache License, Version 2.0).
+
+   All patch files distributed under `engines/` have been modified by the RedRSI Team
+   to add hot-swap runtime hooks or lossless serving performance optimizations.

@@ -1,0 +1,34 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from redrsi_serve.scheduler_and_agents import OpenAICompatibleLLMClient, _extract_json_dict
+
+
+class LLMResponseTests(unittest.TestCase):
+    def test_unclosed_reasoning_must_not_promote_embedded_schema(self):
+        with self.assertRaisesRegex(ValueError,'Unfinished reasoning'):
+            _extract_json_dict('<think>Example: {"summary":"...","target_scope":"..."}')
+
+    def test_truncated_and_placeholder_responses_retry_before_returning_candidate(self):
+        responses=[
+            {'choices':[{'finish_reason':'length','message':{'content':'<think>Example: {"summary":"..."}'}}],
+             'usage':{'prompt_tokens':10,'completion_tokens':8}},
+            {'choices':[{'finish_reason':'stop','message':{'content':'{"summary":"...","target_scope":"..."}'}}],
+             'usage':{'prompt_tokens':11,'completion_tokens':9}},
+            {'choices':[{'finish_reason':'stop','message':{'content':'{"action":"propose_candidate","summary":"Inspect the active attention launch","inspect_targets":[]}'}}],
+             'usage':{'prompt_tokens':12,'completion_tokens':10}}]
+        requests=[]
+        def call(req, **kwargs):
+            requests.append(json.loads(req.data))
+            return io.BytesIO(json.dumps(responses.pop(0)).encode())
+        client=OpenAICompatibleLLMClient(api_base='http://127.0.0.1/v1',api_key='test',model='test')
+        with patch('redrsi_serve.scheduler_and_agents._DIRECT_OPENER.open',side_effect=call):
+            result, _, _=client.chat_json_with_stats('system','task')
+        self.assertEqual(result['action'],'propose_candidate')
+        self.assertEqual([p['max_tokens'] for p in requests],[8192,16384,32768])
+        self.assertEqual(client.reported_prompt_tokens,33)
+        self.assertEqual(client.reported_completion_tokens,27)
+
+if __name__=='__main__':unittest.main()

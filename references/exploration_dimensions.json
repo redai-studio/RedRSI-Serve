@@ -1,0 +1,47 @@
+{
+  "version": "1.0.0",
+  "dimensions": [
+    {
+      "id": "topology",
+      "label": "并行切分拓扑 (TP / DP / EP / Attn-DP)",
+      "skill": "parallel-topology-and-comm",
+      "match_keys": ["tp_size", "dp_size", "ep_size", "attn_dp_size", "enable_dp_attention", "enable_dp_lm_head"],
+      "match_keywords": ["topology", "parallel", "tp_size", "dp_size"]
+    },
+    {
+      "id": "scheduling_wave",
+      "label": "并发波次与分块预算 (Batch Wave & Chunked Prefill)",
+      "skill": "batch-wave-and-slo-scheduling",
+      "match_keys": ["max_running_requests", "chunked_prefill_size", "max_prefill_tokens", "prefill_decode_interval", "schedule_conservativeness", "stream_interval"],
+      "match_keywords": ["wave", "chunked", "prefill", "schedule", "batch"]
+    },
+    {
+      "id": "comm_collectives",
+      "label": "集合通信与融合归约 (AllReduce Fusion / NVLS / SymmMem)",
+      "skill": "parallel-topology-and-comm",
+      "match_keys": ["enable_flashinfer_allreduce_fusion", "flashinfer_allreduce_fusion_backend", "enable_nccl_nvls", "enable_symm_mem", "enable_torch_symm_mem", "disable_custom_all_reduce"],
+      "match_keywords": ["allreduce", "nvls", "mnnvl", "symm_mem", "comm"]
+    },
+    {
+      "id": "backend_dispatch",
+      "label": "算子与注意力后端派发 (Attention / MoE / GEMM Backends)",
+      "skill": "quant-moe-attention-backends",
+      "match_keys": ["attention_backend", "decode_attention_backend", "prefill_attention_backend", "moe_runner_backend", "bf16_gemm_backend", "fp8_gemm_backend", "linear_attn_prefill_backend", "linear_attn_decode_backend", "sampling_backend"],
+      "match_keywords": ["backend", "flashinfer", "cutlass", "gemm", "attention"]
+    },
+    {
+      "id": "graph_and_cache",
+      "label": "静态图档位与缓存池管理 (CUDA Graph / KV Pool / RadixCache / Speculative)",
+      "skill": "batch-wave-and-slo-scheduling",
+      "match_keys": ["cuda_graph_max_bs", "cuda_graph_max_bs_decode", "cuda_graph_bs", "mem_fraction_static", "disable_radix_cache", "mamba_radix_cache_strategy", "speculative_algorithm"],
+      "match_keywords": ["cuda_graph", "radix", "kv_cache", "mem_fraction", "speculative", "nextn"]
+    },
+    {
+      "id": "source_and_triton_kernel",
+      "label": "引擎热路径源码与 Triton 算子融合 (Source & Kernel Fusion)",
+      "skill": "safe-kernel-and-source-patching",
+      "match_keys": [],
+      "match_keywords": ["triton", "kernel", "fusion", "hotpath", "patch", "rmsnorm", "topk", "moe_sum"]
+    }
+  ]
+}

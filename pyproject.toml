@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "redrsi-serve"
+version = "1.0.0"
+description = "RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "RedRSI Team"}
+]
+keywords = [
+    "llm",
+    "inference",
+    "serving",
+    "sglang",
+    "vllm",
+    "vllm-ascend",
+    "multi-agent",
+    "recursive-self-improvement",
+    "hot-swap",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Distributed Computing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+redrsi-serve = "redrsi_serve.run:main"
+redrsi = "redrsi_serve.run:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["redrsi_serve*"]
+
+[tool.setuptools.package-data]
+redrsi_serve = ["data/*.json", "data/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["runs", ".git", ".redrsi_jit_cache"]

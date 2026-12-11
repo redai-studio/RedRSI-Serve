@@ -1,0 +1,48 @@
+{
+  "version": "1.0.0",
+  "description": "Hardware x Quantization x SGLang Backend Compatibility Guardrails distilled from empirical GPU traces.",
+  "sm_profiles": {
+    "sm90": {
+      "arch_label": "NVIDIA Hopper (SM90 / H800 / H20)",
+      "forbidden_flags_true": [
+        "enable_deepseek_v4_fp4_indexer"
+      ],
+      "quant_backend_rules": [
+        {
+          "when_quant_not_in": [
+            "fp8",
+            "modelopt",
+            "modelopt_fp4",
+            "mxfp4"
+          ],
+          "forbid_moe_runner_backend": [
+            "flashinfer_trtllm",
+            "flashinfer_cutlass",
+            "flashinfer_mxfp4"
+          ],
+          "reason": "FlashInfer TRTLLM/CUTLASS MoE requires quantized fp8/fp4 weights."
+        },
+        {
+          "when_model_contains": "deepseek-v4",
+          "forbid_moe_runner_backend": [
+            "deep_gemm"
+          ],
+          "forbid_moe_a2a_backend": [
+            "deepep"
+          ],
+          "reason": "DSv4 MXFP4 packed experts require flashinfer_mxfp4/humming on SM90; DeepEP lacks MegaMoE."
+        }
+      ]
+    }
+  },
+  "universal_sglang_rules": [
+    {
+      "id": "ep_matches_tp_without_a2a",
+      "description": "When moe_a2a_backend is unset or 'none', ep_size must be 1 or equal to tp_size."
+    },
+    {
+      "id": "tbo_requires_dp_or_a2a",
+      "description": "enable_two_batch_overlap=True requires attn_dp_size > 1 (enable_dp_attention) or moe_a2a_backend != 'none'."
+    }
+  ]
+}
