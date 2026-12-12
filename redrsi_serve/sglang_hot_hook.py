@@ -85,6 +85,12 @@ def _code_semantics_key(code_obj: Any) -> Any:
 
 def _callables_semantically_identical(fn_a: Any, fn_b: Any) -> bool:
     """Compare functions across `@torch.no_grad()` / `@functools.wraps` decorators & line shifts."""
+    # Class dictionaries store descriptors, not bound methods. Binding is
+    # itself semantic, even when the underlying function is unchanged.
+    if type(fn_a) in (classmethod, staticmethod) or type(fn_b) in (classmethod, staticmethod):
+        if type(fn_a) is not type(fn_b):
+            return False
+        fn_a, fn_b = fn_a.__func__, fn_b.__func__
     try:
         ua = inspect.unwrap(fn_a)
         ub = inspect.unwrap(fn_b)
@@ -101,6 +107,9 @@ def _callables_semantically_identical(fn_a: Any, fn_b: Any) -> bool:
 
 def _wrap_callable_with_counter(fn: Any, sym_key: str) -> Any:
     """Wrap a pure Python function with a lightweight C-speed execution counter (tracks graph-capture + eager calls)."""
+    if type(fn) in (classmethod, staticmethod):
+        counted = _wrap_callable_with_counter(fn.__func__, sym_key)
+        return fn if counted is fn.__func__ else type(fn)(counted)
     if not inspect.isfunction(fn) or getattr(fn, "_orsi_counted", False):
         return fn
     _CALL_COUNTS[sym_key] = 0
@@ -237,8 +246,11 @@ def _disable_call_counters() -> None:
                 setattr(mod, key, obj.__wrapped__)
             elif inspect.isclass(obj) and getattr(obj, "__module__", "") == name:
                 for attr, fn in list(vars(obj).items()):
-                    if inspect.isfunction(fn) and getattr(fn, "_orsi_counted", False):
-                        setattr(obj, attr, fn.__wrapped__)
+                    descriptor = type(fn) if type(fn) in (classmethod, staticmethod) else None
+                    func = fn.__func__ if descriptor else fn
+                    if inspect.isfunction(func) and getattr(func, "_orsi_counted", False):
+                        original = func.__wrapped__
+                        setattr(obj, attr, descriptor(original) if descriptor else original)
 
 
 def _call_recapture_all(mr: Any, scheduler: Any) -> bool:
