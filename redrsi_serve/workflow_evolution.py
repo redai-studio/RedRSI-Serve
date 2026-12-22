@@ -33,6 +33,30 @@ READONLY_SPAWN_PATTERNS: Tuple[str, ...] = (
 )
 
 
+def _stage_shares(wf: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    """Read profiler estimates or legacy shares, preserving explicit zeroes."""
+    def percent(key: str) -> Optional[float]:
+        try:
+            value = float(wf[key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return value if 0 <= value <= 100 else None
+
+    # A failed timing probe can still produce a clamped 5/95 or 95/5 estimate.
+    if wf.get("single_req_ttft_ms") != 0 and wf.get("single_req_tpot_ms") != 0:
+        prefill = percent("estimated_prefill_share_pct")
+        decode = percent("estimated_decode_share_pct")
+        if prefill is not None and decode is not None:
+            return prefill, decode
+
+    prefill = percent("prefill_share_pct")
+    decode = percent("decode_share_pct")
+    return (
+        prefill if prefill is not None else percent("prefill_pct"),
+        decode if decode is not None else percent("decode_pct"),
+    )
+
+
 class WorkflowAndFleetEvolver:
     """Thread-safe controller for dynamic specialist scaling and online workflow self-evolution."""
 
@@ -252,10 +276,9 @@ class WorkflowAndFleetEvolver:
                 self.generation += 1
                 wf_str = ""
                 if isinstance(stage_waterfall, dict) and stage_waterfall:
-                    p_pct = stage_waterfall.get("prefill_share_pct") or stage_waterfall.get("prefill_pct")
-                    d_pct = stage_waterfall.get("decode_share_pct") or stage_waterfall.get("decode_pct")
+                    p_pct, d_pct = _stage_shares(stage_waterfall)
                     if p_pct is not None and d_pct is not None:
-                        wf_str = f" (Current waterfall: Prefill={p_pct}%, Decode={d_pct}%)"
+                        wf_str = f" (Last profile: Prefill={p_pct}%, Decode={d_pct}%)"
                 clue = (
                     f"[Gen {self.generation}] `{role}` landed `{target_scope}` ({speedup_pct:+.2f}% -> {after_tok_s} tok/s){wf_str}. "
                     "Re-evaluate orthogonal bottlenecks on top of this new baseline!"
@@ -311,7 +334,9 @@ class WorkflowAndFleetEvolver:
                 return False, f"Blocked read-only pseudo-worker spawn matching {pat!r}; specialists must propose executable optimizations."
         return True, "ok"
 
-    def compute_bottleneck_role_demand(self, board_dict: Dict[str, Any]) -> List[Tuple[str, float, str]]:
+    def compute_bottleneck_role_demand(
+        self, board_dict: Dict[str, Any], *, n_experts: Optional[int] = None
+    ) -> List[Tuple[str, float, str]]:
         """Score specialist roles strictly from live Profiler hotspots, waterfall, and topology."""
         topo = str(board_dict.get("topology_summary") or "")
         is_1p1d = "1P1D" in topo
@@ -319,10 +344,10 @@ class WorkflowAndFleetEvolver:
         wf = board_dict.get("stage_waterfall") or {}
         prof_rep = board_dict.get("profiler_report") or {}
         py_hot = prof_rep.get("live_python_hotpaths") or []
-        arch_info = ((prof_rep.get("model_introspection") or {}).get("arch_summary") or {})
-        n_experts = int(arch_info.get("n_routed_experts") or 1)  # default non-zero unless explicitly 0
-        if "n_routed_experts" in arch_info and arch_info.get("n_routed_experts") == 0:
-            n_experts = 0
+        if n_experts is None:
+            arch_info = (prof_rep.get("model_introspection") or {}).get("arch_summary") or {}
+            count = arch_info.get("n_routed_experts")
+            n_experts = 1 if count in (None, "") else int(count)
 
         scores: Dict[str, float] = {
             "schedule": 26.0,
@@ -352,8 +377,9 @@ class WorkflowAndFleetEvolver:
                 scores["kernel_norm"] += share * 1.25
                 reasons["kernel_norm"] = f"Target Norm/Activation/Prologue hotspot `{kname[:48]}` ({share:.1f}% device share)"
 
-        prefill_pct = float(wf.get("prefill_share_pct") or wf.get("prefill_pct") or 50.0)
-        decode_pct = float(wf.get("decode_share_pct") or wf.get("decode_pct") or 50.0)
+        prefill, decode = _stage_shares(wf)
+        prefill_pct = prefill if prefill is not None else 50.0
+        decode_pct = decode if decode is not None else 50.0
         if prefill_pct >= 60.0:
             scores["schedule"] += 15.0
             reasons["schedule"] = f"Prefill dominates ({prefill_pct:.1f}%): optimize chunked_prefill_size, batching & KV/Radix admission"
@@ -429,7 +455,8 @@ class WorkflowAndFleetEvolver:
                 if accepts == 0 and (cons_rej >= 3 or dead_hits >= 2 or cons_pf >= 3):
                     prune_candidates.append((2, aid, role, f"auto_prune_ineffective(rej={cons_rej},dead={dead_hits},pf={cons_pf})"))
 
-        ranked_demand = self.compute_bottleneck_role_demand(full)
+        # Use the same architecture signal for pruning, backfill and starvation boosts.
+        ranked_demand = self.compute_bottleneck_role_demand(full, n_experts=n_experts if has_arch else None)
         with self._lock:
             rotatable_missing = sum(
                 1
