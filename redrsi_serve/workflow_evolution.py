@@ -336,21 +336,42 @@ class WorkflowAndFleetEvolver:
         }
         reasons: Dict[str, str] = {r: f"Optimize active {r} bottlenecks from live profiler" for r in scores}
 
+        # Accumulate every match, but point each mission at its largest contributor.
+        peak_share: Dict[str, float] = {}
+
+        def add_hotspot(role: str, label: str, weight: float, name: str, share: float) -> None:
+            scores[role] += share * weight
+            if share > peak_share.get(role, 0.0):
+                peak_share[role] = share
+                reasons[role] = f"Target {label} `{name[:48]}` ({share:.1f}% device share)"
+
         for h in hotspots[:12]:
             kname = str(h.get("name") or h.get("kernel") or "").lower()
-            share = float(h.get("share_pct") or h.get("cuda_time_pct") or h.get("device_time_pct") or 5.0)
-            if any(w in kname for w in ("allreduce", "all_reduce", "nccl", "hccl", "rccl", "allgather", "a2a", "all_to_all", "cross_device")):
-                scores["comm_compile"] += share * 1.4
-                reasons["comm_compile"] = f"Target collective hotspot `{kname[:48]}` ({share:.1f}% device share)"
-            if any(w in kname for w in ("attn", "flash", "mla", "kda", "mamba", "fla", "rope", "rotary", "page", "kv")):
-                scores["kernel_attn"] += share * 1.3
-                reasons["kernel_attn"] = f"Target attention/sequence kernel `{kname[:48]}` ({share:.1f}% device share)"
+            shares = (h.get(k) for k in ("share_pct", "cuda_time_pct", "device_time_pct"))
+            share = float(next((value for value in shares if value not in (None, "")), 5.0))
+            if share <= 0:
+                continue
+            if any(w in kname for w in (
+                "allreduce", "all_reduce", "nccl", "hccl", "rccl", "allgather", "a2a",
+                "all_to_all", "alltoall", "cross_device",
+            )):
+                add_hotspot("comm_compile", "collective hotspot", 1.4, kname, share)
+
+            # FlashInfer also implements non-attention kernels. Match the operation
+            # and treat short markers as tokens (e.g. "fla" vs "flat", "act" vs "compact").
+            op = kname.replace("flashinfer", " ")
+            tokens = re.split(r"[^a-z0-9]+", op)
+            if "fla" in tokens or any(w in op for w in (
+                "attn", "attention", "flash", "mla", "kda", "mamba", "rope", "rotary", "page", "kv",
+            )):
+                add_hotspot("kernel_attn", "attention/sequence kernel", 1.3, kname, share)
             if n_experts > 0 and any(w in kname for w in ("moe", "topk", "expert", "cutlass", "gemm", "marlin", "fp8", "w4a8", "grouped")):
-                scores["kernel_moe"] += share * 1.3
-                reasons["kernel_moe"] = f"Target MoE/GEMM hotspot `{kname[:48]}` ({share:.1f}% device share)"
-            if any(w in kname for w in ("norm", "rms", "silu", "act", "ihc", "engram", "residual", "elementwise", "quant")):
-                scores["kernel_norm"] += share * 1.25
-                reasons["kernel_norm"] = f"Target Norm/Activation/Prologue hotspot `{kname[:48]}` ({share:.1f}% device share)"
+                add_hotspot("kernel_moe", "MoE/GEMM hotspot", 1.3, kname, share)
+            if "act" in tokens or any(w in kname for w in (
+                "norm", "rms", "silu", "activation", "actandmul", "ihc", "engram",
+                "residual", "elementwise", "quant",
+            )):
+                add_hotspot("kernel_norm", "Norm/Activation/Prologue hotspot", 1.25, kname, share)
 
         prefill_pct = float(wf.get("prefill_share_pct") or wf.get("prefill_pct") or 50.0)
         decode_pct = float(wf.get("decode_share_pct") or wf.get("decode_pct") or 50.0)
