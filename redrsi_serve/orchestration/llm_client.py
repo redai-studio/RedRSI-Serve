@@ -25,6 +25,36 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ENV_OPENER = urllib.request.build_opener()
 
 
+def _parse_dotenv_value(raw: str) -> str:
+    """Parse one dotenv value. Quoted strings may contain `#`; unquoted `#` is a comment.
+
+    `v.strip().strip('"')` turned `OPENAI_API_KEY="sk-..."  # production` into
+    `sk-..."  # production`, which is then sent as the Bearer token.
+    """
+    s = raw.strip()
+    if not s:
+        return s
+    quote = s[0]
+    if quote in ("'", '"'):
+        out: List[str] = []
+        i = 1
+        while i < len(s):
+            ch = s[i]
+            if quote == '"' and ch == "\\" and i + 1 < len(s):
+                out.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                return "".join(out)
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    comment = re.search(r"\s+#", s)
+    if comment:
+        s = s[: comment.start()].rstrip()
+    return s
+
+
 def load_dotenv_if_present(search_dirs: Optional[List[pathlib.Path]] = None) -> None:
     dirs = search_dirs or [pathlib.Path.cwd(), pathlib.Path(__file__).resolve().parents[2]]
     for d in dirs:
@@ -44,7 +74,7 @@ def load_dotenv_if_present(search_dirs: Optional[List[pathlib.Path]] = None) -> 
                 line = line[len("export "):].strip()
             k, v = line.split("=", 1)
             k = k.strip()
-            v = v.strip().strip("'").strip('"')
+            v = _parse_dotenv_value(v)
             if k and k not in os.environ:
                 os.environ[k] = v
 
