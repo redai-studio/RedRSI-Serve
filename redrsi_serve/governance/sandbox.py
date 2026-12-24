@@ -348,6 +348,18 @@ _FOREIGN_VENDOR_TOKENS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def _path_has_vendor_token(rel_low: str, token: str) -> bool:
+    """Match a vendor marker as a path/identifier token, not a raw substring.
+
+    `"npu" in "gpu_input_batch.py"` is True because `input` contains `npu`, which
+    dropped vLLM/SGLang input-batch sources from NVIDIA/PPU/ROCm specialist lists.
+    Require a non-alphanumeric boundary so `npu_input_batch.py` still matches.
+    """
+    if not token:
+        return False
+    return re.search(r"(^|[^a-z0-9])" + re.escape(token) + r"(?=[^a-z0-9]|$)", rel_low) is not None
+
+
 def is_foreign_or_unused_file(
     rel_path: str,
     vendor: str = "",
@@ -357,7 +369,7 @@ def is_foreign_or_unused_file(
     low = rel_path.lower().replace("\\", "/")
     v = (vendor or "").lower().strip()
     for bad in _FOREIGN_VENDOR_TOKENS.get(v, ()):
-        if bad in low:
+        if _path_has_vendor_token(low, bad):
             return True
     if language_only and any(vt in low for vt in ("_vl.py", "/vision", "vision_", "mm_schedule")):
         return True
