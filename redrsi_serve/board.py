@@ -151,11 +151,17 @@ class SharedOptimizationBoard:
             self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
             all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
             self._seq = max(all_seqs) if all_seqs else 0
+            stored_fp = d.get("seen_fingerprints")
+            if isinstance(stored_fp, dict):
+                for fp, detail in stored_fp.items():
+                    if fp:
+                        self._seen_fingerprints[str(fp)] = str(detail)
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             for r in self.rejected_ledger:
-                if not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
+                if not self._is_transient_reject(r.reject_reason, r.apply_mode):
                     self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
+            self._restore_fingerprints_from_journal()
             for ag in (d.get("agents") or []):
                 aid = str(ag.get("agent_id") or "")
                 if aid:
@@ -372,6 +378,62 @@ class SharedOptimizationBoard:
                 self.in_flight_claims.pop(target_scope, None)
                 self._persist_unlocked()
 
+    @staticmethod
+    def _is_transient_reject(reject_reason: str, apply_mode: str) -> bool:
+        """Rejects that must not blacklist a fingerprint across resume (rate gates, stop, timeouts)."""
+        reason = reject_reason or ""
+        if any(
+            tok in reason
+            for tok in (
+                "Cold-restart rate gate",
+                "unrecognized arguments: ----",
+                "System stopped:",
+                "Scheduler error:",
+            )
+        ):
+            return True
+        if apply_mode == "precheck_reject" and any(tok in reason for tok in ("Connection refused", "timed out")):
+            return True
+        return False
+
+    def _remember_attempt_fingerprint(self, attempt: Dict[str, Any]) -> None:
+        fp = str(attempt.get("fingerprint") or "")
+        if not fp:
+            return
+        seq = attempt.get("seq_id", "?")
+        if attempt.get("accepted"):
+            self._seen_fingerprints[fp] = f"already accepted in #{seq}"
+            return
+        reason = str(attempt.get("reject_reason") or "")
+        apply_mode = str(attempt.get("apply_mode") or "")
+        if self._is_transient_reject(reason, apply_mode):
+            return
+        self._seen_fingerprints[fp] = f"already rejected in #{seq}: {reason[:80]}"
+
+    def _restore_fingerprints_from_journal(self) -> None:
+        """Rebuild duplicate fingerprints from attempts.jsonl (full history, not the TUI last-30 window)."""
+        journal = self.run_dir / "attempts.jsonl"
+        if not journal.is_file():
+            return
+        try:
+            with journal.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    attempt = row.get("attempt") if isinstance(row, dict) else None
+                    if isinstance(attempt, dict):
+                        self._remember_attempt_fingerprint(attempt)
+                        seq = attempt.get("seq_id")
+                        if isinstance(seq, int):
+                            self._seq = max(self._seq, seq)
+        except OSError:
+            return
+
     def check_duplicate(self, req: PatchRequest) -> Optional[str]:
         fp = req.normalized_fingerprint()
         with self._lock:
@@ -442,21 +504,7 @@ class SharedOptimizationBoard:
                     "dead_path_hits": 0,
                 },
             )
-            is_transient = (not accepted) and (
-                any(
-                    tok in rec.reject_reason
-                    for tok in (
-                        "Cold-restart rate gate",
-                        "unrecognized arguments: ----",
-                        "System stopped:",
-                        "Scheduler error:",
-                    )
-                )
-                or (
-                    apply_mode == "precheck_reject"
-                    and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
-                )
-            )
+            is_transient = (not accepted) and self._is_transient_reject(rec.reject_reason, apply_mode)
             if not is_transient:
                 ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
                 if apply_mode != "precheck_reject":
@@ -753,6 +801,7 @@ class SharedOptimizationBoard:
                 "rejected_count": len(self.rejected_ledger),
                 "accepted_ledger": [dataclasses.asdict(a) for a in self.accepted_ledger],
                 "rejected_recent": [dataclasses.asdict(r) for r in self.rejected_ledger[-30:]],
+                "seen_fingerprints": dict(self._seen_fingerprints),
             }
 
     def _persist_unlocked(self) -> None:
