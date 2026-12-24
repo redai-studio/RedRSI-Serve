@@ -87,7 +87,14 @@ class EngineHotSwapMixin:
             act = str(cmd.get("action") or "")
             resp = self._vllm_control(act, timeout=min(timeout, 65.0), **{k: v for k, v in cmd.items() if k != "action"})
             if isinstance(resp, dict) and "results" in resp:
-                workers = [w for w in (resp.get("results") or []) if isinstance(w, dict)]
+                raw_results = list(resp.get("results") or [])
+                workers = [w for w in raw_results if isinstance(w, dict)]
+                # vLLM serializes a worker exception as a string. Dropping those rows
+                # made `ok_all` true whenever any remaining dict said ok, so a TP/DP
+                # hot_code/revert could commit with silent failed ranks.
+                if len(workers) != len(raw_results):
+                    err = next((w for w in raw_results if not isinstance(w, dict)), "non-dict worker result")
+                    return False, {"ok": False, "error": f"vLLM rank error: {err}"}
                 ok_all = bool(workers) and all(bool(w.get("ok")) for w in workers)
                 first_bad = next((w for w in workers if not w.get("ok")), None)
                 base_info = dict(first_bad if first_bad is not None else (workers[0] if workers else {}))
