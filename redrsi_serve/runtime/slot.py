@@ -202,9 +202,11 @@ class ResidentEngineSlot:
                 error = str(info.get("error") or "")
                 if ("above boot-allocated symmetric multicast buffer" in error or
                         "re-allocating symmetric" in error) and not e.weight_resident_only:
+                    update.restart = True
                     update.mode = "structural_reload"
                     e._eval_phase("cold_restart")
                     e.start_or_restart_server()
+                    return None
                 else:
                     return ApplyFailure(f"Hot sched update failed: {error}", True)
         if update.sources:

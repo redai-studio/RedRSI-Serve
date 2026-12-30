@@ -449,6 +449,14 @@ class EngineHotSwapMixin:
         tx = self._active_candidate = CandidateTransaction(update, saved, started)
         prior_recovery_sec = 0.0
         try:
+            # A restarted parent imports from disk, including any staged source.
+            if self._server_dirty and not update.restart:
+                rec_t0 = time.monotonic()
+                self._eval_phase("recover_accepted_service")
+                self.ensure_accepted_service()
+                prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
+                tx.started = time.monotonic()  # Recovery belongs to the previous candidate.
+
             self._eval_phase("apply_files_and_unit_test")
             error = self._stage_candidate(req, sources)
             if error:
@@ -459,13 +467,6 @@ class EngineHotSwapMixin:
                     "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": error,
                 })
                 return tx
-
-            if self._server_dirty and not update.restart:
-                rec_t0 = time.monotonic()
-                self._eval_phase("recover_accepted_service")
-                self.slot.recover()
-                prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
-                tx.started = time.monotonic()  # Recovery belongs to the previous candidate.
 
             failure = self.slot.apply(update, saved.files)
             if failure:
@@ -733,6 +734,13 @@ class EngineHotSwapMixin:
 
     def _failed_candidate(self, tx, exc):
         failed_phase = self._phase_name
+        if failed_phase == "recover_accepted_service":
+            return self._finish_candidate(tx, {
+                "accepted": False, "apply_mode": tx.update.mode,
+                "measurement_terminal": "interrupted" if isinstance(exc, InterruptedError) else "runtime_failed",
+                "reject_reason": f"Parent recovery failed before staging: {str(exc)[:180]}",
+                "gpu_eval_sec": 0.0,
+            })
         server_alive = False
         if not tx.update.restart:
             with contextlib.suppress(Exception):

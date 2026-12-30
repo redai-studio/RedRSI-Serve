@@ -14,6 +14,7 @@ from redrsi_serve.engine import EngineSlot, ResidentSGLangEngine
 from redrsi_serve.governance import PatchRequest
 from redrsi_serve.vllm_worker_extension import RSIWorkerExtension
 from tests._support import temp_dir
+from tests.architecture import _helpers as cases
 
 
 class EngineStateContractTests(unittest.TestCase):
@@ -146,6 +147,66 @@ class EngineStateContractTests(unittest.TestCase):
         a, b = (e.slot.inspect(source_id="frozen").identity for e in (left, right))
         self.assertEqual(a.deployment_id, b.deployment_id)
         self.assertNotEqual(a.runtime_id, b.runtime_id)
+
+
+class DirtyRecoveryTests(cases.VerifyPublishSplitTests):
+    """A recovered resident must load the published files, never a staged successor."""
+
+    def setUp(self):
+        super().setUp()
+        self.e._server_dirty = True
+        self.boot = []
+
+        def restart():
+            self.boot.append(self.file.read_text())
+            self.e._server_dirty = False
+
+        self.e.start_or_restart_server = restart
+
+    def test_parent_recovers_before_candidate_and_survives_rollback(self):
+        tx = self.e.prepare(self.req, self.sources)
+        self.assertIsNone(tx.result)
+        self.assertEqual(self.file.read_text(), "value = 2\n")
+        self.e.rollback(tx)
+        self.assertEqual(self.boot, ["value = 1\n"])
+        self.e._run_golden_accuracy.assert_called_once_with(record_reference=False)
+        self.assertFalse(self.e._server_dirty)
+        self.assertEqual(self.file.read_text(), self.boot[0])
+
+    def test_failed_parent_check_never_stages_or_reverts_successor(self):
+        self.e._run_golden_accuracy.side_effect = TimeoutError("parent check")
+        self.e._stage_candidate = Mock(return_value=None)
+        with patch("redrsi_serve.engine._http_json", return_value={}):
+            tx = self.e.prepare(self.req, self.sources)
+        self.e._stage_candidate.assert_not_called()
+        self.assertEqual(tx.result["measurement_terminal"], "runtime_failed")
+        self.assertTrue(self.e._server_dirty)
+        self.assertFalse(self.events)
+        self.assertIsNone(self.e._active_candidate)
+
+    def test_failed_recovery_never_clears_dirty(self):
+        self.e._run_golden_accuracy.side_effect = TimeoutError("no evidence")
+        with self.assertRaises(TimeoutError):
+            self.e.ensure_accepted_service()
+        self.assertTrue(self.e._server_dirty)
+
+    def test_structural_successor_does_not_boot_twice(self):
+        self.e.requires_structural_reload.return_value = True
+        tx = self.e.prepare(self.req, self.sources)
+        self.assertEqual(self.boot, ["value = 2\n"])
+        self.e.rollback(tx)
+        self.assertTrue(self.e._server_dirty)
+
+    def test_hot_schedule_fallback_is_a_structural_rollback(self):
+        self.e._server_dirty = False
+        self.e.weight_resident_only = False
+        self.e._send_hook_cmd = Mock(return_value=(False, {"error": "re-allocating symmetric buffer"}))
+        tx = self.e.prepare(self.req, {})
+        self.assertIsNone(tx.result)
+        self.e._send_hook_cmd = self.control
+        self.e.rollback(tx)
+        self.assertTrue(self.e._server_dirty)
+        self.assertNotIn("revert", self.events)
 
 
 class RankReceiptTests(unittest.TestCase):

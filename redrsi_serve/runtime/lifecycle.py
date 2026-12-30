@@ -259,13 +259,16 @@ class EngineLifecycleMixin:
             extra_headers={'Authorization':'Bearer '+self._vllm_control_token})
 
     def ensure_accepted_service(self):
-        """Recover before diagnostics, including the frozen numerical gate."""
+        """Recover the published service before staging a hot update or running diagnostics."""
         if self._server_dirty:
-            self.slot.recover()
-            ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
-            if not ok:
+            try:
+                self.slot.recover()
+                ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
+                if not ok:
+                    raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+            except BaseException:
                 self._server_dirty = True
-                raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+                raise
 
     def run_operator_probe(self, spec):
         self.ensure_accepted_service()
