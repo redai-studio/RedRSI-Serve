@@ -266,8 +266,9 @@ class EngineLifecycleMixin:
                 ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
                 if not ok:
                     raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+                self.refresh_accepted_runtime_launch()
             except BaseException:
-                self._server_dirty = True
+                self._invalidate_runtime()
                 raise
 
     def run_operator_probe(self, spec):

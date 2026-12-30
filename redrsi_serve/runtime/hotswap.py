@@ -314,6 +314,20 @@ class EngineHotSwapMixin:
         )
         return cls_res.tier == TIER_COLD_RESTART
 
+    def _invalidate_runtime(self):
+        self._server_dirty = True
+        self.slot.invalidate()
+        self.accepted_runtime_launch = {}
+        self.accepted_runtime_capabilities = {}
+        self.resident_buffer_rows = {}
+
+    def _read_resident_launch(self):
+        ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
+        if not self.slot.observe_sglang(ok, info):
+            self._invalidate_runtime()
+            raise RuntimeError("No consistent launch evidence for the current resident generation")
+        return info.get("resolved_launch_by_stage") or {"single": info["resolved_launch"]}, info
+
     def refresh_accepted_runtime_launch(self) -> None:
         if getattr(self, "disable_hot_runtime", False):
             self.accepted_runtime_launch = {"single": dict(self.launch_cfg)}
@@ -330,18 +344,15 @@ class EngineHotSwapMixin:
             return
         if not self._hook_supported:
             return
-        ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
-        self.slot.observe_sglang(ok, info)
-        if ok:
-            self.accepted_runtime_launch = info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch") or {}}
-            self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
-                "single":info.get("execution_capabilities") or {}}
-            prefer_runtime_cuda_evidence(self.accelerator_profile,[d for stage in self.accepted_runtime_capabilities.values()
-                if isinstance(stage,dict) for d in stage.get('cuda_runtime_devices',[])])
-            self.resident_buffer_rows = info.get("resident_buffer_rows") or {}
+        self.accepted_runtime_launch, info = self._read_resident_launch()
+        self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
+            "single":info.get("execution_capabilities") or {}}
+        prefer_runtime_cuda_evidence(self.accelerator_profile,[d for stage in self.accepted_runtime_capabilities.values()
+            if isinstance(stage,dict) for d in stage.get('cuda_runtime_devices',[])])
+        self.resident_buffer_rows = info.get("resident_buffer_rows") or {}
 
     def is_effective_noop(self, req: PatchRequest) -> bool:
-        if req.all_edits() or req.env_updates or req.cuda_extension:
+        if getattr(self, "_server_dirty", False) or req.all_edits() or req.env_updates or req.cuda_extension:
             return False
         checks = []
         stages = self.accepted_runtime_launch
@@ -412,6 +423,17 @@ class EngineHotSwapMixin:
         if tx.publication:
             tx.publication.path.unlink(missing_ok=True)
         self.slot.rollback(dirty=tx.update.restart if dirty is None else dirty, revert_hook=revert_hook)
+        # A revert acknowledgement alone does not identify the restored settings.
+        previous = getattr(self, "accepted_runtime_launch", {})
+        if (previous and tx.update.launch_keys and revert_hook and not self._server_dirty
+                and self.engine_kind == "sglang" and self._hook_supported):
+            try:
+                observed, _ = self._read_resident_launch()
+                if any(observed.get(stage, {}).get(key) != cfg.get(key)
+                       for stage, cfg in previous.items() for key in tx.update.launch_keys):
+                    self._invalidate_runtime()
+            except Exception:
+                self._invalidate_runtime()
 
     def rollback(self, tx: CandidateTransaction):
         """Discard a prepared or locally verified candidate without publishing it."""
@@ -725,8 +747,12 @@ class EngineHotSwapMixin:
             self.best_probe_ms = result["probe_ms"]
             if tel.get("wave_ms", 0) > 0:
                 self.best_wave_ms = min(tel["best_wave_ms"], tel["wave_ms"])
-            with contextlib.suppress(Exception):
+            try:
                 self.refresh_accepted_runtime_launch()
+            except Exception as exc:
+                # Publication is already final. Invalidate observations, never undo the commit.
+                self._invalidate_runtime()
+                tel["runtime_refresh_error"] = type(exc).__name__
             result["gpu_eval_sec"] = round(time.monotonic() - tx.started, 2)
         except Exception as exc:
             return self._failed_candidate(tx, exc)

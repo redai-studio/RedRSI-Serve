@@ -148,6 +148,28 @@ class EngineStateContractTests(unittest.TestCase):
         self.assertEqual(a.deployment_id, b.deployment_id)
         self.assertNotEqual(a.runtime_id, b.runtime_id)
 
+    def test_unverified_ping_cannot_replace_the_accepted_snapshot(self):
+        for failure in ("missing", "empty", "old", "drift"):
+            with self.subTest(failure=failure):
+                e = self.engine()
+                e.refresh_accepted_runtime_launch()
+                ok, info = e._send_hook_cmd.return_value
+                if failure == "missing":
+                    ok = False
+                elif failure == "empty":
+                    info["resolved_launch"] = {}
+                elif failure == "drift":
+                    info["rank_receipts"] = [{"resolved_launch": info["resolved_launch"]},
+                                             {"resolved_launch": {"chunked_prefill_size": 8192}}]
+                else:
+                    info["generation"] = "old"
+                e._send_hook_cmd.return_value = ok, info
+                with self.assertRaises(RuntimeError):
+                    e.refresh_accepted_runtime_launch()
+                self.assertTrue(e._server_dirty)
+                self.assertFalse(e.accepted_runtime_launch)
+                self.assertIsNone(e.slot.inspect().identity.runtime_id)
+
 
 class DirtyRecoveryTests(cases.VerifyPublishSplitTests):
     """A recovered resident must load the published files, never a staged successor."""
@@ -207,6 +229,64 @@ class DirtyRecoveryTests(cases.VerifyPublishSplitTests):
         self.e.rollback(tx)
         self.assertTrue(self.e._server_dirty)
         self.assertNotIn("revert", self.events)
+
+
+class RuntimeRefreshTests(cases.VerifyPublishSplitTests):
+    """Committed state must not be mistaken for verified resident state."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.accepted_runtime_launch = {"single": {"max_prefill_tokens": 1024}}
+        self.e.accepted_runtime_capabilities = {"single": {"graph": True}}
+        self.e.resident_buffer_rows = {"old": 8}
+        self.e._generation_id = "live"
+        self.e.accelerator_profile = {}
+        self.req.edits = []
+        self.rollback_request = PatchRequest(
+            "back", "agent", "schedule", "config", "back", launch_updates={"max_prefill_tokens": 1024})
+
+    def test_lost_refresh_after_commit_does_not_undo_publication_or_keep_stale_noop(self):
+        tx = self.e.prepare(self.req, {})
+        self.assertTrue(self.e.verify(tx, 100).passed)
+        self.e.refresh_accepted_runtime_launch.side_effect = TimeoutError("lost ping")
+        result = self.e.publish(tx)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["git_commit"], self.e.current_git_head())
+        self.assertEqual(self.e.launch_cfg["max_prefill_tokens"], 2048)
+        self.assertTrue(result["eval_telemetry"]["recovery_required"])
+        self.assertEqual(self.e.accepted_runtime_launch, {})
+        self.assertFalse(self.e.accepted_runtime_capabilities)
+        self.assertFalse(self.e.resident_buffer_rows)
+        self.assertFalse(self.e.is_effective_noop(self.rollback_request))
+        self.assertNotIn("revert", self.events)
+
+    def test_recovery_must_refresh_the_accepted_configuration(self):
+        e = self.e
+        e._server_dirty = True
+        e.start_or_restart_server = Mock(side_effect=lambda: setattr(e, "_server_dirty", False))
+        e.refresh_accepted_runtime_launch.side_effect = TimeoutError("unavailable")
+        with self.assertRaises(TimeoutError):
+            e.ensure_accepted_service()
+        self.assertTrue(e._server_dirty)
+        self.assertFalse(e.is_effective_noop(self.rollback_request))
+
+    def test_hot_rollback_drift_cannot_be_reused(self):
+        e = self.e
+        tx = e.prepare(self.req, {})
+        e._send_hook_cmd = Mock(return_value=(True, {"ok": True, "reverted": True,
+            "run_dir": str(e.run_dir), "generation": "live", "resolved_launch": {"max_prefill_tokens": 2048}}))
+        e.rollback(tx)
+        self.assertTrue(e._server_dirty)
+        self.assertFalse(e.is_effective_noop(self.rollback_request))
+
+    def test_confirmed_rollback_is_reusable(self):
+        e = self.e
+        tx = e.prepare(self.req, {})
+        e._send_hook_cmd = Mock(return_value=(True, {"ok": True, "reverted": True,
+            "run_dir": str(e.run_dir), "generation": "live", "resolved_launch": {"max_prefill_tokens": 1024}}))
+        e.rollback(tx)
+        self.assertFalse(e._server_dirty)
+        self.assertTrue(e.is_effective_noop(self.rollback_request))
 
 
 class RankReceiptTests(unittest.TestCase):

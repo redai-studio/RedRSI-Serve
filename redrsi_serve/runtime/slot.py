@@ -107,8 +107,17 @@ class ResidentEngineSlot:
                        "launch": info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch", {})},
                        "resident_buffer_rows": info.get("resident_buffer_rows", {}),
                        "decode_graph_captured": info.get("decode_graph_captured")}
+            receipts = info.get("rank_receipts_by_stage") or {"single": info.get("rank_receipts", [])}
+            for stage, launch in runtime["launch"].items():
+                if not isinstance(launch, dict) or not launch:
+                    return False
+                for row in receipts.get(stage, []):
+                    peer = row.get("resolved_launch")
+                    if not peer or any(peer.get(k) != launch.get(k) for k in HOT_SCHED_KEYS | HOT_GRAPH_SCHED_KEYS):
+                        return False
             caps = info.get("execution_capabilities_by_stage") or {"single": info.get("execution_capabilities", {})}
             self._observation = self._process(), copy.deepcopy(runtime), copy.deepcopy(caps)
+        return self._observation is not None
 
     def observe_vllm(self, workers):
         # Called only after the existing full rank and generation checks.
