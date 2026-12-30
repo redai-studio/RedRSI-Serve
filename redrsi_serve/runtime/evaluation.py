@@ -108,6 +108,21 @@ def evaluate_full_batch(run_once) -> MeasurementReceipt:
     return evaluate(FullBatchBenchmark(), dispatch)
 
 
+def byte_exact_evidence(engine, reason: str, tokens, packed: bytes) -> Optional[bool]:
+    """Only a complete comparison can establish byte parity across all checked workloads."""
+    reference = getattr(engine, "golden_acc_tokens", None)
+    expected = getattr(engine, "golden_acc_bytes", None)
+    if not tokens or not packed or not reference or not expected:
+        return None
+    if tokens != reference or packed != expected:
+        return False
+    if getattr(engine, "agent_session_suite", None) is None:
+        return True
+    if reason.endswith("+multiturn_mm_golden_locked") or reason.startswith("Multimodal multi-turn golden HTTP failure:"):
+        return None
+    return reason.endswith("+multiturn_mm_byte_exact")
+
+
 class EngineEvaluationMixin:
     """Implements two-level lossless golden verification (Δp) and fixed-workload throughput sweeps."""
 

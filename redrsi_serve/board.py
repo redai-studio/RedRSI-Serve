@@ -466,7 +466,7 @@ class SharedOptimizationBoard:
         apply_mode: str,
         after_ms: Optional[float] = None,
         after_tok_s: Optional[float] = None,
-        byte_exact_passed: bool = False,
+        byte_exact_passed: Optional[bool] = None,
         unit_test_passed: bool = True,
         gpu_eval_sec: float = 0.0,
         reject_reason: str = "",

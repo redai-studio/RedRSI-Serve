@@ -728,7 +728,7 @@ class CentralGPUScheduler:
             apply_mode=str(res["apply_mode"]),
             after_ms=res.get("after_ms"),
             after_tok_s=res.get("after_tok_s"),
-            byte_exact_passed=bool(res.get("byte_exact_passed")),
+            byte_exact_passed=res.get("byte_exact_passed"),
             unit_test_passed=bool(res.get("unit_test_passed", True)),
             gpu_eval_sec=measured_eval_s,
             reject_reason=str(res.get("reject_reason") or ""),

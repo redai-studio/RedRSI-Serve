@@ -47,7 +47,7 @@ from redrsi_serve.engine_taxonomy import (
 )
 from redrsi_serve.governance.contracts import GateVerdict, MeasurementReceipt, thaw
 from redrsi_serve.governance.gate import Gate
-from redrsi_serve.runtime.evaluation import evaluate_full_batch
+from redrsi_serve.runtime.evaluation import byte_exact_evidence, evaluate_full_batch
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.publication import Publication
@@ -91,6 +91,7 @@ class CandidateTransaction:
     committed_candidate: str = ""
     hot_commit_attempted: bool = False
     publication: Optional[Publication] = None
+    byte_exact_passed: Optional[bool] = None
 
 
 def _sglang_ranks(cfg):
@@ -400,6 +401,7 @@ class EngineHotSwapMixin:
 
     def _finish_candidate(self, tx, result):
         self._active_candidate = None
+        result["byte_exact_passed"] = tx.byte_exact_passed
         tx.result = result
         self._finish_phases(result)
         req = tx.update.request
@@ -449,7 +451,7 @@ class EngineHotSwapMixin:
         }
         if tx.receipt is not None:
             result.update(after_ms=tx.receipt.metrics["latency_ms"], after_tok_s=tx.receipt.metrics["output_tok_s"],
-                          byte_exact_passed=True, unit_test_passed=True, eval_telemetry=tx.telemetry)
+                          unit_test_passed=True, eval_telemetry=tx.telemetry)
         return self._finish_candidate(tx, result)
 
     def prepare(self, req: PatchRequest, candidate_sources) -> CandidateTransaction:
@@ -485,7 +487,7 @@ class EngineHotSwapMixin:
                 self._restore(tx, dirty=self._server_dirty, revert_hook=False)
                 self._finish_candidate(tx, {
                     "accepted": False, "apply_mode": "unit_test_reject",
-                    "unit_test_passed": False, "byte_exact_passed": False,
+                    "unit_test_passed": False,
                     "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": error,
                 })
                 return tx
@@ -495,7 +497,7 @@ class EngineHotSwapMixin:
                 self._restore(tx, dirty=failure.recovery_required, revert_hook=not failure.server_untouched)
                 result = {
                     "measurement_terminal": "apply_failed", "accepted": False, "apply_mode": update.mode,
-                    "unit_test_passed": True, "byte_exact_passed": False,
+                    "unit_test_passed": True,
                     "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": failure.reason,
                 }
                 if failure.server_untouched is not None:
@@ -529,7 +531,7 @@ class EngineHotSwapMixin:
         tx.verdict = verdict
         result = {
             "measurement_terminal": verdict.terminal, "accepted": False, "apply_mode": tx.update.mode,
-            "unit_test_passed": True, "byte_exact_passed": verdict.terminal != "accuracy_rejected",
+            "unit_test_passed": True,
             "gpu_eval_sec": round(elapsed, 2), "reject_reason": verdict.reason,
             "eval_telemetry": telemetry,
         }
@@ -552,9 +554,10 @@ class EngineHotSwapMixin:
         try:
             self._eval_phase("accuracy")
             # Step 3: Parallel fixed-reference accuracy gate.
-            acc_ok, acc_reason, _, _ = self._run_golden_accuracy(
+            acc_ok, acc_reason, tokens, packed = self._run_golden_accuracy(
                 record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(req)
             )
+            tx.byte_exact_passed = byte_exact_evidence(self, acc_reason, tokens, packed)
             if not acc_ok:
                 verdict = GateVerdict(False, f"Lossless accuracy gate failed: {acc_reason}", "accuracy_rejected")
                 return self._reject(tx, verdict, {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms})
@@ -723,7 +726,7 @@ class EngineHotSwapMixin:
             needs_ack = not tx.update.restart and self._has_hot_code_channel()
             result = {
                 "accepted": True, "apply_mode": tx.update.mode,
-                "unit_test_passed": True, "byte_exact_passed": True,
+                "unit_test_passed": True, "byte_exact_passed": tx.byte_exact_passed,
                 "after_ms": tx.receipt.metrics["latency_ms"], "after_tok_s": cand_tok_s,
                 "probe_ms": tel["probe_ms"] if tel["probe_ms"] > 0 else self.best_probe_ms,
                 "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
@@ -790,7 +793,6 @@ class EngineHotSwapMixin:
             "accepted": False,
             "apply_mode": tx.update.mode,
             "unit_test_passed": True,
-            "byte_exact_passed": False,
             "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
             "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
             "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,

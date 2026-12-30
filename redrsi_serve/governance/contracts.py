@@ -136,7 +136,7 @@ class AttemptRecord:
     before_tok_s: float
     after_tok_s: Optional[float]
     speedup_pct: float
-    byte_exact_passed: bool
+    byte_exact_passed: Optional[bool]
     unit_test_passed: bool
     gpu_eval_sec: float
     reject_reason: str = ""
