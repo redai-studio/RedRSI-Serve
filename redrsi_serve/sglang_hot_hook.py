@@ -380,19 +380,29 @@ def _recapture_code_graphs_cleanly(mr: Any, scheduler: Optional[Any] = None) -> 
         raise RuntimeError(f'Prefill/decode graph recapture failed; worker recovery required: {exc}') from exc
 
 
-def _write_rank0_status(cmd: Dict[str, Any], payload: Dict[str, Any]) -> None:
+def _write_status(cmd: Dict[str, Any], payload: Dict[str, Any]) -> None:
     status_file = cmd.get("status_file")
     if not status_file:
         return
     try:
         from sglang.srt.runtime_context import get_parallel
-        if get_parallel().tp_rank != 0:
-            return
+        parallel = get_parallel()
     except Exception:
-        pass
+        parallel = None
     try:
-        with open(str(status_file), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        if cmd.get("command_id"):
+            # One O_APPEND write per worker. The HTTP leader can finish before its peers.
+            row = dict(payload, action=cmd["action"], command_id=cmd["command_id"],
+                       generation=os.environ.get("OPEN_RSI_ENGINE_GENERATION"),
+                       run_dir=os.environ.get("OPEN_RSI_V12_CMD_DIR"),
+                       rank=getattr(parallel, "tp_rank", None), pp_rank=getattr(parallel, "pp_rank", 0),
+                       dp_rank=0 if getattr(parallel, "attn_dp_enabled", False)
+                       else (getattr(parallel, "dp_rank", None) or 0))
+            with open(status_file, "ab", buffering=0) as f:
+                f.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
+        elif not getattr(parallel, "tp_rank", 0):
+            with open(status_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
     except OSError:
         pass
 
@@ -1039,8 +1049,10 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
     scheduler = controller.scheduler
     try:
         expected=os.environ.get('OPEN_RSI_ENGINE_GENERATION','')
-        if action!='ping' and expected and cmd.get('generation')!=expected:
-            _write_rank0_status(cmd,{'ok':False,'error':'Engine generation mismatch'})
+        wrong_owner = cmd.get("command_id") and (
+            not expected or cmd.get("run_dir") != os.environ.get("OPEN_RSI_V12_CMD_DIR"))
+        if wrong_owner or (expected and cmd.get("generation") != expected and action != "ping"):
+            _write_status(cmd,{'ok':False,'error':'Engine generation mismatch'})
             return False
         if action == "ping":
             mr = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
@@ -1055,7 +1067,7 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
                 "weight_gb": round(float(getattr(mr, "weight_load_mem_usage", 0.0) or 0.0), 2),
                 "decode_graph_captured": bool(getattr(mr, "decode_cuda_graph_captured", False)),
             }
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == 'operator_probe':
             from orsi_operator_probe import execute_operator_probe
@@ -1068,47 +1080,47 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
             result['probe_id']=cmd['probe_id']
             artifact=pathlib.Path(os.environ['OPEN_RSI_V12_CMD_DIR'])/f"operator_probe_{cmd['probe_id']}.{os.getpid()}.json"
             temporary=artifact.with_suffix('.tmp');temporary.write_text(json.dumps(result));temporary.replace(artifact)
-            _write_rank0_status(cmd,result)
+            _write_status(cmd,result)
             return not result.get('recovery_required',False)
         if action == "hot_code":
             _CALL_COUNTS.clear()
             _EAGER_CALL_COUNTS.clear()
             res = _apply_hot_code(scheduler, cmd)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == "hot_sched":
             res = _apply_hot_sched(scheduler, cmd)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == "reset_stats":
             for k_c in list(_EAGER_CALL_COUNTS.keys()):
                 _EAGER_CALL_COUNTS[k_c] = 0
-            _write_rank0_status(cmd, {"ok": True})
+            _write_status(cmd, {"ok": True})
             return True
         if action == "freeze_stats":
             _disable_call_counters()
-            _write_rank0_status(cmd, _collect_runtime_stats(scheduler))
+            _write_status(cmd, _collect_runtime_stats(scheduler))
             return True
         if action == "get_stats":
-            _write_rank0_status(cmd, _collect_runtime_stats(scheduler))
+            _write_status(cmd, _collect_runtime_stats(scheduler))
             return True
         if action == "revert":
             _CALL_COUNTS.clear()
             _EAGER_CALL_COUNTS.clear()
             res = _revert_active(scheduler)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return bool(res['ok'])
         if action == "commit":
             if _GRAPH_DIRTY:
                 raise RuntimeError('Cannot commit while CUDA graphs require recovery')
             _ACTIVE_BACKUP = None
             _GRAPH_DIRTY = False
-            _write_rank0_status(cmd, {"ok": True, "committed": True})
+            _write_status(cmd, {"ok": True, "committed": True})
             return True
-        _write_rank0_status(cmd, {"ok": False, "error": f"Unknown action: {action}"})
+        _write_status(cmd, {"ok": False, "error": f"Unknown action: {action}"})
         return False
     except _ColdImportRequiredError as exc:
-        _write_rank0_status(cmd, {
+        _write_status(cmd, {
             "ok": False,
             "recovery_required": False,
             "server_untouched": True,
@@ -1122,7 +1134,7 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
             _revert_active(scheduler, recapture=False)
         except Exception:
             pass
-        _write_rank0_status(cmd, {"ok": False, "recovery_required": True,
+        _write_status(cmd, {"ok": False, "recovery_required": True,
                                  "error": f"{type(exc).__name__}: {exc}", "traceback": tb})
         return False
 

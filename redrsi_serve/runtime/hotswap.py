@@ -93,6 +93,49 @@ class CandidateTransaction:
     publication: Optional[Publication] = None
 
 
+def _sglang_ranks(cfg):
+    tp, pp, dp = (int(cfg.get(k) or 1) for k in ("tp_size", "pp_size", "dp_size"))
+    if cfg.get("enable_dp_attention") or int(cfg.get("attn_dp_size") or 1) > 1:
+        dp = 1  # attention DP is partitioned within the TP group
+    return {(d, p, t) for d in range(dp) for p in range(pp) for t in range(tp)}
+
+
+def _rank_result(cmd, workers, expected, transport_ok=True):
+    """Only a complete set of acknowledgements owned by this command may succeed."""
+    by_rank = {}
+    errors = []
+    for row in workers:
+        if not isinstance(row, dict):
+            errors.append("Malformed worker receipt")
+            continue
+        key = tuple(row.get(k) for k in ("dp_rank", "pp_rank", "rank"))
+        if not all(type(i) is int for i in key) or key not in expected or key in by_rank:
+            errors.append(f"Unexpected or duplicate rank {key}")
+            continue
+        if any(row.get(k) != cmd[k] for k in ("action", "command_id", "generation", "run_dir")):
+            errors.append(f"Stale or foreign receipt for rank {key}")
+            continue
+        by_rank[key] = row
+    missing = expected - by_rank.keys()
+    if missing:
+        errors.append(f"Missing rank receipts {sorted(missing)}")
+    ordered = [by_rank[k] for k in sorted(by_rank)]
+    bad = [row for row in ordered if row.get("ok") is not True or row.get("recovery_required")]
+    untouched = bool(ordered) and not errors and all(row.get("server_untouched") for row in ordered)
+    for row in bad:
+        errors.append(f"TP{row['rank']}: {row.get('error') or row.get('errors') or 'worker failed'}")
+    info = dict((bad or ordered or [{}])[0])
+    fields = ("rank", "dp_rank", "pp_rank", "ok", "error", "command_id", "generation")
+    if cmd["action"] == "ping":
+        fields += ("resolved_launch",)
+    info["rank_receipts"] = [{k: row.get(k) for k in fields} for row in ordered]
+    if errors or not transport_ok or not ordered:
+        info.update(ok=False, error="; ".join(errors) or "Transport failure",
+                    recovery_required=not untouched, server_untouched=untouched)
+        return False, info
+    return True, info
+
+
 class EngineHotSwapMixin:
     """Routes validated edits across Tier-1/2/3 hot-updates and enforces monotonic git transactions."""
 
@@ -103,9 +146,16 @@ class EngineHotSwapMixin:
         return bool(getattr(self, "_hook_supported", False) or (getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False)))
 
     def _send_hook_cmd(self, cmd: Dict[str, Any], timeout: float = 120.0) -> Tuple[bool, Dict[str, Any]]:
+        act = str(cmd.get("action") or "")
+        collective = act in {"hot_code", "hot_sched", "commit", "revert", "ping"}
+        if collective:
+            cmd = dict(cmd, generation=self._generation_id, run_dir=str(self.run_dir),
+                       command_id=secrets.token_hex(16))
         if getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False):
-            act = str(cmd.get("action") or "")
             resp = self._vllm_control(act, timeout=min(timeout, 65.0), **{k: v for k, v in cmd.items() if k != "action"})
+            if collective:
+                workers = resp.get("results") if isinstance(resp, dict) else None
+                return _rank_result(cmd, workers if isinstance(workers, list) else [], self._vllm_expected_ranks())
             if isinstance(resp, dict) and "results" in resp:
                 workers = [w for w in (resp.get("results") or []) if isinstance(w, dict)]
                 ok_all = bool(workers) and all(bool(w.get("ok")) for w in workers)
@@ -124,7 +174,7 @@ class EngineHotSwapMixin:
                 return ok_all, base_info
             return bool(isinstance(resp, dict) and resp.get("ok")), (resp if isinstance(resp, dict) else {})
 
-        nonce = int(time.time() * 1000000) % 2_000_000_000
+        nonce = secrets.randbelow(2_000_000_000)
         cmd_name = f"orsi_cmd_{nonce}.json"
         status_name = f"hook_status_{nonce}.json"
         cmd_p = self.run_dir / cmd_name
@@ -133,38 +183,54 @@ class EngineHotSwapMixin:
         cmd_json = json.dumps({**cmd, "status_file": str(status_p),'generation':self._generation_id}, ensure_ascii=False)
         cmd_p.write_text(cmd_json, encoding="utf-8")
 
+        def call_stage(port, overrides, host=None, remote=False):
+            deadline = time.monotonic() + timeout
+            kwargs = {"host": host} if host else {}
+            reply = _resolve_engine_hook('_http_json', _http_json)(
+                port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}},
+                timeout=timeout, admin=True, **kwargs)
+            updated = bool(reply) and (not isinstance(reply, list) or all(reply))
+            expected = _sglang_ranks({**self.launch_cfg, **overrides}) if collective else set()
+            # HTTP acknowledges the leader. Drain outstanding peers within the same deadline.
+            if remote:
+                path = shlex.quote(str(status_p))
+                left = max(0, deadline - time.monotonic())
+                wait = (f"n={int(left * 50)}; while [ $n -gt 0 ] && "
+                        f"[ $(wc -l < {path} 2>/dev/null || echo 0) -lt {len(expected)} ]; "
+                        "do sleep .02; n=$((n-1)); done; ") if expected else ""
+                raw = self._run_decode_ssh(
+                    f"{wait}cat {path} 2>/dev/null; rm -f {shlex.quote(str(cmd_p))} {path}",
+                    timeout=left + 10).stdout or ""
+            else:
+                while True:
+                    raw = status_p.read_text(encoding="utf-8") if status_p.is_file() else ""
+                    if raw.count("\n") >= len(expected) or (raw and not raw.endswith("\n")) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.005)
+            if collective:
+                try:
+                    workers = [json.loads(line) for line in raw.split("\n") if line]
+                except ValueError:
+                    workers = []
+                return _rank_result(cmd, workers, expected, updated)
+            info = json.loads(raw) if raw.strip() else {}
+            return bool(updated and info.get("ok")), info
+
         try:
             if not self.decode_host:
-                resp = _resolve_engine_hook('_http_json', _http_json)(self.port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True)
-                info = json.loads(status_p.read_text(encoding="utf-8")) if status_p.is_file() else {}
-                updated = bool(resp) and (all(resp) if isinstance(resp, list) else True)
-                return bool(updated and info.get("ok", False)), info
-
-            # 1P1D Mode: Stage command JSON on `decode_host` (<20ms via ControlMaster), then trigger P & D concurrently!
+                return call_stage(self.port, {})
             self._sync_rel_paths_to_decode(self.run_dir, [cmd_name])
-
-            def _call_p() -> Tuple[bool, Dict[str, Any]]:
-                resp_p = _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True, host="127.0.0.1")
-                info_p = json.loads(status_p.read_text(encoding="utf-8")) if status_p.is_file() else {}
-                ok_p = bool(resp_p) and (all(resp_p) if isinstance(resp_p, list) else True) and info_p.get("ok", False)
-                return bool(ok_p), info_p
-
-            def _call_d() -> Tuple[bool, Dict[str, Any]]:
-                resp_d = _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True, host=self.decode_host)
-                r_st = self._run_decode_ssh(
-                    f"cat {shlex.quote(str(status_p))} 2>/dev/null; rm -f {shlex.quote(str(cmd_p))} {shlex.quote(str(status_p))}",
-                    timeout=10.0,
-                )
-                info_d = json.loads(r_st.stdout) if (r_st.stdout or "").strip().startswith("{") else {}
-                ok_d = bool(resp_d) and (all(resp_d) if isinstance(resp_d, list) else True) and info_d.get("ok", False)
-                return bool(ok_d), info_d
-
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_p = pool.submit(_call_p)
-                f_d = pool.submit(_call_d)
+                f_p = pool.submit(call_stage, self.prefill_port, self.prefill_overrides, "127.0.0.1")
+                f_d = pool.submit(call_stage, self.decode_port, self.decode_overrides, self.decode_host, True)
                 ok_p, info_p = f_p.result()
                 ok_d, info_d = f_d.result()
             merged_info = dict(info_d if not ok_d else info_p)
+            if collective:
+                merged_info["rank_receipts_by_stage"] = {"prefill": info_p["rank_receipts"],
+                                                         "decode": info_d["rank_receipts"]}
+                if not (ok_p and ok_d) and not (info_p.get("server_untouched") and info_d.get("server_untouched")):
+                    merged_info.update(ok=False, recovery_required=True, server_untouched=False)
             if cmd.get('action')=='hot_code':
                 merged_info['graph_stages_recaptured']=sorted(set(info_p.get('graph_stages_recaptured',[])+info_d.get('graph_stages_recaptured',[])))
                 merged_info['graph_stages_by_node']={'prefill':info_p.get('graph_stages_recaptured',[]),

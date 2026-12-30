@@ -1,12 +1,18 @@
 """Resident engine state, transition receipts and recovery."""
 
+import json
+import os
+import sys
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+from redrsi_serve import sglang_hot_hook as hook
 from redrsi_serve.engine import EngineSlot, ResidentSGLangEngine
 from redrsi_serve.governance import PatchRequest
+from redrsi_serve.vllm_worker_extension import RSIWorkerExtension
 from tests._support import temp_dir
 
 
@@ -140,3 +146,164 @@ class EngineStateContractTests(unittest.TestCase):
         a, b = (e.slot.inspect(source_id="frozen").identity for e in (left, right))
         self.assertEqual(a.deployment_id, b.deployment_id)
         self.assertNotEqual(a.runtime_id, b.runtime_id)
+
+
+class RankReceiptTests(unittest.TestCase):
+    """Hot actions need the exact cohort, even when the transport reports success."""
+
+    def setUp(self):
+        self.e = e = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
+        e.engine_kind, e.run_dir, e._generation_id = 'sglang', temp_dir(self), 'current'
+        e.decode_host, e.port, e.launch_cfg = None, 1234, {'tp_size': 2}
+        e._server_dirty, e._hook_supported = False, True
+        self.ranks = [0, 1]
+        self.fail = None
+        self.override = {}
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, OPEN_RSI_ENGINE_GENERATION='current',
+                                      OPEN_RSI_V12_CMD_DIR=str(e.run_dir)))
+        stack.enter_context(patch.dict(sys.modules, {'sglang.srt.runtime_context': NS(
+            get_parallel=lambda: self.parallel)}))
+        stack.enter_context(patch('redrsi_serve.engine._http_json', side_effect=self.dispatch))
+        for action in ('_apply_hot_code', '_apply_hot_sched', '_revert_active'):
+            stack.enter_context(patch.object(hook, action, side_effect=self.apply))
+        stack.enter_context(patch.object(hook, '_ACTIVE_BACKUP', None))
+        stack.enter_context(patch.object(hook, '_GRAPH_DIRTY', False))
+
+    def apply(self, *args, **kwargs):
+        if self.parallel.tp_rank == self.fail:
+            raise RuntimeError('injected failure')
+        return {'ok': True, 'rebound_symbols': ['method']}
+
+    def dispatch(self, port, path, body, **kwargs):
+        nonce = body['server_args']['__orsi_cmd_nonce__']
+        cmd = json.loads((self.e.run_dir / f'orsi_cmd_{nonce}.json').read_text())
+        for rank in self.ranks:
+            dp, pp, tp = rank if isinstance(rank, tuple) else (0, 0, rank)
+            self.parallel = NS(tp_rank=tp, pp_rank=pp, dp_rank=dp)
+            if tp == 1:
+                cmd = {**cmd, **self.override}
+            hook._handle_orsi_command(NS(scheduler=None), cmd)
+        return [True]  # SGLang HTTP only acknowledges the group leader.
+
+    def send(self, action, timeout=0.05):
+        return self.e._send_hook_cmd({'action': action}, timeout=timeout)
+
+    def test_nonleader_error_invalidates_apply_and_rollback(self):
+        self.fail = 1
+        for action in ['hot_code', 'hot_sched', 'revert']:
+            with self.subTest(action=action):
+                ok, info = self.send(action)
+                self.assertFalse(ok)
+                self.assertIn('injected failure', info['error'])
+                self.assertTrue(info['recovery_required'])
+                self.assertEqual([(row['rank'], row['ok']) for row in info['rank_receipts']],
+                                 [(0, True), (1, False)])
+        self.e.slot.rollback()
+        self.assertTrue(self.e._server_dirty)
+
+    def test_missing_duplicate_and_wrong_participants_never_commit(self):
+        for ranks in ([0], [0, 0], [0, 2], [0, 1, 1]):
+            with self.subTest(ranks=ranks):
+                self.ranks = ranks
+                self.assertFalse(self.send('commit', timeout=0)[0])
+
+    def test_stale_generation_and_stale_command_do_not_acknowledge(self):
+        for key in ['generation', 'command_id']:
+            with self.subTest(key=key):
+                self.override = {key: 'old'}
+                self.assertFalse(self.send('hot_code')[0])
+
+    def test_ping_is_not_verified_by_a_single_rank(self):
+        self.ranks = [0]
+        self.assertFalse(self.send('ping', timeout=0)[0])
+
+    def test_ping_records_each_resolved_launch_and_legacy_reply_fails_closed(self):
+        with patch.object(hook, '_resolved_runtime_launch', side_effect=[{'n': 1}, {'n': 2}]):
+            ok, info = self.send('ping')
+        self.assertTrue(ok)
+        self.assertIn('rank_receipts', info)
+        self.assertEqual([r['resolved_launch'] for r in info['rank_receipts']], [{'n': 1}, {'n': 2}])
+
+        def legacy(cmd, result):
+            Path(cmd['status_file']).write_text(json.dumps({'ok': True}))
+
+        with patch.object(hook, '_write_status', side_effect=legacy):
+            self.assertFalse(self.send('ping')[0])
+
+    def test_delayed_peer_uses_original_command_without_resending(self):
+        self.ranks = [0]
+
+        def late_peer(_):
+            self.ranks = [1]
+            nonce = int(next(self.e.run_dir.glob('orsi_cmd_*.json')).stem.rsplit('_', 1)[1])
+            self.dispatch(0, '', {'server_args': {'__orsi_cmd_nonce__': nonce}})
+
+        with patch('redrsi_serve.runtime.hotswap.time.sleep', side_effect=late_peer):
+            ok, info = self.send('commit', timeout=1)
+        self.assertTrue(ok)
+        self.assertIn('rank_receipts', info)
+        self.assertEqual(len({r['command_id'] for r in info['rank_receipts']}), 1)
+
+    def test_split_stages_require_both_independent_cohorts(self):
+        e = self.e
+        e.decode_host = 'remote'
+        e.prefill_port, e.decode_port = 1234, 1235
+        e.prefill_overrides, e.decode_overrides = {}, {'tp_size': 1}
+        e._sync_rel_paths_to_decode = lambda *args: None
+        e._run_decode_ssh = lambda *a, **kw: NS(stdout=self.remote)
+        dispatch = self.dispatch
+
+        def transport(port, path, body, **kw):
+            if port == e.prefill_port:
+                return dispatch(port, path, body, **kw)
+            nonce = body['server_args']['__orsi_cmd_nonce__']
+            cmd = json.loads((e.run_dir / f'orsi_cmd_{nonce}.json').read_text())
+            self.remote = json.dumps(dict(cmd, rank=0, dp_rank=0, pp_rank=0, ok=True)) + '\n'
+            return [True]
+
+        with patch('redrsi_serve.engine._http_json', side_effect=transport):
+            ok, info = self.send('revert')
+            self.assertTrue(ok)
+            self.assertIn('rank_receipts_by_stage', info)
+            self.assertEqual({k: len(v) for k, v in info['rank_receipts_by_stage'].items()},
+                             {'prefill': 2, 'decode': 1})
+            e.decode_overrides['tp_size'] = 2
+            self.assertFalse(self.send('revert')[0])
+
+    def test_worker_order_does_not_change_rank_zero_payload(self):
+        self.ranks = [(1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
+        self.e.launch_cfg['dp_size'] = 2
+        ok, info = self.send('hot_code')
+        self.assertTrue(ok)
+        self.assertEqual(info['rebound_symbols'], ['method'])
+        self.assertEqual(len(info.get('rank_receipts', ())), 4)
+        self.assertTrue(self.send('revert')[0])
+
+    def test_vllm_missing_or_foreign_worker_fails_even_with_ok_results(self):
+        self.e.engine_kind, self.e._vllm_control_enabled = 'vllm', True
+        self.e.launch_cfg = {'tensor_parallel_size': 2}
+
+        def control(action, **kw):
+            workers = []
+            for tp in self.ranks:
+                w = RSIWorkerExtension()
+                w.rank, w.parallel_config = tp, NS(data_parallel_rank=0)
+                cmd = dict(kw, action=action, run_dir=str(self.e.run_dir), generation='current')
+                with patch.object(w, '_revert_vllm', return_value={'ok': True}):
+                    row = w.orsi_control(json.dumps(cmd))
+                if tp == 1:
+                    row.update(self.override)
+                workers.append(row)
+            return {'results': workers}
+
+        self.e._vllm_control = control
+        self.assertTrue(self.send('revert')[0])
+        for ranks, override in (([0], {}), ([0, 1], {'rank': 3}), ([0, 1], {'generation': 'old'}),
+                                ([0, 1], {'command_id': 'old'}), ([0, 1], {'run_dir': '/other'})):
+            with self.subTest(ranks=ranks, override=override):
+                self.ranks, self.override = ranks, override
+                self.assertFalse(self.send('revert')[0])
+        self.e._vllm_control = lambda *a, **kw: {'ok': True}
+        self.assertFalse(self.send('commit')[0])

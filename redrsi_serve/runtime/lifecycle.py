@@ -314,10 +314,8 @@ class EngineLifecycleMixin:
             self._server_dirty=True
             raise
 
-    def _verify_vllm_workers(self):
-        self.slot.invalidate()
-        response=self._vllm_control('ping')
-        workers=response.get('results') or []
+    def _vllm_expected_ranks(self):
+        # vLLM rank already includes PP, and DP has its own index.
         tp=int(self.launch_cfg.get('tensor_parallel_size') or 1)
         pp=int(self.launch_cfg.get('pipeline_parallel_size') or 1)
         dp_total=int(self.launch_cfg.get('data_parallel_size') or 0)
@@ -325,15 +323,19 @@ class EngineLifecycleMixin:
         if getattr(self,'peer_hosts',None):
             n_nodes=1+len(self.peer_hosts)
             eff_dp=dp_total if dp_total>=n_nodes else max(1,(getattr(self,'gpu_count',tp)//max(1,tp*pp)))*n_nodes
-            expected_set={tp*pp*eff_dp}
         else:
-            expected_set={tp*pp*dp_local}
-            if dp_total>dp_local:
-                expected_set.add(tp*pp*dp_total)
-        identities={(w.get('dp_rank'),w.get('rank')) for w in workers}
-        if len(workers) not in expected_set or len(identities)!=len(workers) or not all(
+            eff_dp=dp_total or dp_local
+        return {(d, 0, rank) for d in range(eff_dp) for rank in range(tp*pp)}
+
+    def _verify_vllm_workers(self):
+        self.slot.invalidate()
+        response=self._vllm_control('ping')
+        workers=response.get('results') or []
+        expected=self._vllm_expected_ranks()
+        identities={(w.get('dp_rank'),0,w.get('rank')) for w in workers}
+        if identities!=expected or len(identities)!=len(workers) or not all(
             w.get('ok') and w.get('run_dir')==str(self.run_dir) and w.get('generation')==self._generation_id for w in workers):
-            raise RuntimeError(f'Incomplete vLLM worker identity or generation mismatch: {len(identities)} distinct ranks, expected {sorted(expected_set)}')
+            raise RuntimeError(f'Incomplete vLLM worker identity or generation mismatch: {len(identities)} distinct ranks, expected {len(expected)}')
         (self.run_dir/'worker_identity.json').write_text(json.dumps(workers,indent=2))
         self.slot.observe_vllm(workers)
         return workers
