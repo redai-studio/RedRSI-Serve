@@ -26,11 +26,11 @@ redrsi_serve/
 │
 ├── runtime/                        # Layer 3 — RSI-Adapted Serving Engine Runtime (§4.3)
 │   ├── hardware.py                 # GPU/NPU/ROCm discovery, serving Python resolution, HTTP/network helpers
-│   ├── workspace.py                # `EngineWorkspaceMixin`: isolated git worktrees, peer SSH sync, CPU compile
+│   ├── workspace.py                # Isolated worktrees, peer sync, CPU compile, staging and Git restoration
 │   ├── lifecycle.py                # `EngineLifecycleMixin`: worker launch/stop, IPC resident weight-cache daemon
 │   ├── slot.py                     # EngineSlot protocol and native resident engine transitions
 │   ├── evaluation.py               # Numerical evidence collection and benchmark dispatch
-│   ├── hotswap.py                  # `EngineHotSwapMixin`: Tier-1/2/3 hot-swap routing & git commit/revert
+│   ├── hotswap.py                  # Single-slot candidate verification, publication and rollback
 │   └── profiling.py                # `EngineProfilingMixin`: stage waterfall & hardware hotspot trace attribution
 │
 ├── data/                           # Static packaged assets (no inline HTML blobs in Python)
@@ -78,6 +78,19 @@ Each `ResidentSGLangEngine` owns one `slot`. The `EngineSlot` protocol exposes `
 `runtime.evaluation.evaluate` calls `Benchmark.prepare` once. Each `plan_trials` result is an independent batch. The dispatcher returns one receipt per trial ID. Evaluation validates the batch before calling `consume` in plan order, even for out-of-order results. An empty plan ends the measurement with `finalize`. A capacity-search benchmark could select another batch from the previous evidence. A pool dispatcher could execute the batch concurrently. Neither Goodput search nor parallel dispatch is enabled.
 
 The Red candidate path retains its early numerical checks, untimed warmups, diagnostic FastProbe and conditional matched-wave screen. The formal `FullBatchBenchmark` issues exactly one trial. The request benchmark reports whole-batch throughput. The optional session benchmark keeps its P90 TTFT objective and separate wall throughput. The pure Gate checks the error-rate contract first and qualifies a latency at or below `best_ms / (1 + min_gain_pct / 100)`, with the existing 0.35% default. Re-evaluating a receipt never runs inference or publishes a change.
+
+## Candidate transaction
+
+The scheduler holds the same accelerator lock throughout `apply_verify_and_commit_or_revert` and records one completed result on the board. The same transaction can be driven in stages while its caller retains exclusive ownership of the slot.
+
+| Operation | Effect |
+| --- | --- |
+| `prepare` | Save source bytes, launch and environment overrides, accepted metadata and Git parent. Stage the candidate, run its existing unit check and apply the native update. |
+| `verify` | Run the numerical screens and benchmark. A passing verdict leaves the receipt staged. Accepted counters, Git, hook finalization and best probe/wave values remain unchanged. |
+| `publish` | Require a passing receipt on this slot. Commit the owned files, obtain the hot worker acknowledgement when required, then refresh accepted state. No second measurement runs. |
+| `rollback` | Discard staged changes and restore the saved workspace. Revert a hot worker or mark the service for cold recovery. Local evidence survives a deliberate discard. |
+
+Preparation failures and rejected measurements roll back automatically. A runtime interruption has no Gate verdict. A failed worker acknowledgement preserves the rejected commit under `refs/orsi/rejected/`, conditionally restores the parent and requires service recovery. A closed transaction cannot publish again.
 
 ## Measurement evidence
 

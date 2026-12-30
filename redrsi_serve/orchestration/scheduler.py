@@ -653,6 +653,24 @@ class CentralGPUScheduler:
         self._event('enqueued', item)
         self._publish_queue()
 
+    def _record_candidate_result(self, req, res, measured_eval_s) -> AttemptRecord:
+        """The board sees only a completed transaction, never a locally eligible candidate."""
+        return self.board.record_attempt(
+            req,
+            accepted=bool(res["accepted"]),
+            apply_mode=str(res["apply_mode"]),
+            after_ms=res.get("after_ms"),
+            after_tok_s=res.get("after_tok_s"),
+            byte_exact_passed=bool(res.get("byte_exact_passed")),
+            unit_test_passed=bool(res.get("unit_test_passed", True)),
+            gpu_eval_sec=measured_eval_s,
+            reject_reason=str(res.get("reject_reason") or ""),
+            git_commit=str(res.get("git_commit") or ""),
+            updated_launch=res.get("updated_launch"),
+            eval_telemetry=res.get("eval_telemetry"),
+            measurement_terminal=res.get("measurement_terminal", ""),
+        )
+
     def _gpu_consumer_loop(self) -> None:
         while not self._stop_ev.is_set():
             self._active_item = None
@@ -745,21 +763,7 @@ class CentralGPUScheduler:
                     if res.get("accepted") and res.get("probe_ms"):
                         self.board.best_probe_ms = float(res["probe_ms"])
                     measured_eval_s = float(res.get("gpu_eval_sec") or 0.0)
-                    rec = self.board.record_attempt(
-                        req,
-                        accepted=bool(res["accepted"]),
-                        apply_mode=str(res["apply_mode"]),
-                        after_ms=res.get("after_ms"),
-                        after_tok_s=res.get("after_tok_s"),
-                        byte_exact_passed=bool(res.get("byte_exact_passed")),
-                        unit_test_passed=bool(res.get("unit_test_passed", True)),
-                        gpu_eval_sec=measured_eval_s,
-                        reject_reason=str(res.get("reject_reason") or ""),
-                        git_commit=str(res.get("git_commit") or ""),
-                        updated_launch=res.get("updated_launch"),
-                        eval_telemetry=res.get("eval_telemetry"),
-                        measurement_terminal=res.get("measurement_terminal", ""),
-                    )
+                    rec = self._record_candidate_result(req, res, measured_eval_s)
                     if rec.accepted:
                         print(
                             f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} ACCEPTED] "
