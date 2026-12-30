@@ -1,7 +1,25 @@
 """Candidate publication, durable attempt history and recovery."""
 
+import concurrent.futures
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from redrsi_serve.board import SharedOptimizationBoard
+from redrsi_serve.direct_goal import DirectGoalRunner
+from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.governance import FileEdit, PatchRequest
+from redrsi_serve.nested_workflow import (
+    ParallelNestedWorkflowRunner, ThreadSafeTaskNotes, inspect_source_spans,
+)
+from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+
+from tests._support import init_git
 from tests.architecture import _helpers
 
 
@@ -140,3 +158,158 @@ class VerifyPublishSplitTests(_helpers.VerifyPublishSplitTests):
         self.assertEqual(combined[0], [
             "prepare", "apply_files_and_unit_test", "hot_apply", "hot_sched", "accuracy", "untimed_warmup",
             "fast_probe", "matched_wave_screen", "full_benchmark", "commit", "commit", ""])
+
+
+class PublishedSourceTests(unittest.TestCase):
+    """Agents and parallel CPU checks must not see an in-flight engine patch."""
+
+    path = "python/sglang/srt/layers/layernorm.py"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.engine = e = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
+        e.run_dir, e.engine_dir = root, root / "engine"
+        e.engine_kind, e.decode_host, e.peer_hosts = "sglang", "", []
+        e.build_env = dict
+        self.file = e.engine_dir / self.path
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("def forward(x):\n    return x + 1\n")
+        (e.engine_dir / "server_args.py").write_text("parser.add_argument('--tp-size', default=1)\n")
+        init_git(e.engine_dir, "engine")
+        self.board = SharedOptimizationBoard(root, "model", "cpu", 1)
+        self.board.set_baseline(e.current_git_head(), 100, 10, {}, {})
+        self.board.runtime_context["execution_capabilities"] = {
+            "loaded_module_types": [{"source_file": str(self.file)}]
+        }
+        self.req = PatchRequest("id", "agent", "kernel_norm", "norm", "edit",
+                                edits=[FileEdit(self.path, "forward", "return x + 1", "return x + 3")])
+        e._stage_candidate(self.req, {self.path: "def forward(x):\n    return x + 2\n",
+                                      "server_args.py": "parser.add_argument('--tp-size', default=2)\n"})
+        self.scheduler = CentralGPUScheduler(e, self.board)
+        self.addCleanup(self.scheduler.stop, wait=True)
+        self.runner = ParallelNestedWorkflowRunner(
+            agent_id="agent", role="kernel_norm", mission="test", llm=None,
+            scheduler=self.scheduler, board=self.board, engine_dir=e.engine_dir,
+            repo_root=Path(__file__).resolve().parents[2], task_notes=ThreadSafeTaskNotes(root),
+        )
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.engine.engine_dir, text=True)
+
+    def commit(self):
+        self.git("commit", "-qam", "engine")
+
+    def test_direct_reads_board_revision_even_after_git_commit_before_ack(self):
+        self.commit()
+        read = {"action": "tool", "tool": "read_file_range", "args": {"path": self.path}}
+        llm = SimpleNamespace(chat_json_with_stats=lambda *a, **k: (read, 0, 0))
+        runner = DirectGoalRunner("agent", llm, self.scheduler, self.board, self.engine.engine_dir)
+        runner.run_one_workflow_round(threading.Event())
+        self.assertIn("return x + 1", runner.history[-1]["result"]["content"])
+        self.board.current_commit = self.engine.current_git_head()
+        runner.run_one_workflow_round(threading.Event())
+        self.assertIn("return x + 2", runner.history[-1]["result"]["content"])
+
+    def test_nested_investigation_and_digest_are_pinned_for_the_round(self):
+        stop = threading.Event()
+        contexts = []
+
+        def ask(system, prompt, **kwargs):
+            contexts.append(json.loads(prompt.split("```json\n")[1].split("\n```")[0]))
+            if len(contexts) == 1:
+                self.commit()
+                self.board.current_commit = self.engine.current_git_head()
+                return {"action": "tool", "tool": "read_file_range", "args": {"path": self.path}}, 0, 0
+            stop.set()
+            return {"action": "insufficient_evidence"}, 0, 0
+
+        self.runner.llm = SimpleNamespace(chat_json_with_stats=ask)
+        self.runner.run_one_workflow_round(stop)
+        windows = contexts[0]["runtime_overview"]["premounted_hot_source_windows"]
+        self.assertIn("return x + 1", windows[self.path])
+        self.assertIn("return x + 1", contexts[1]["prior_steps"][0]["output_preview"])
+        self.assertEqual(self.runner._digest_cache["macro_lever_declarations"][0]["default_expression"], "1")
+
+    def test_workflow_preflight_and_repair_read_published_source(self):
+        ok, error = self.runner._validate_candidate_on_cpu(self.req, {})
+        self.assertTrue(ok, error)
+        self.req.edits[0].search_code = "return x + 2"
+        ok, error = self.runner._validate_candidate_on_cpu(self.req, {})
+        self.assertFalse(ok)
+        self.assertIn("return x + 1", error)
+        self.assertNotIn("return x + 2", error)
+
+    def test_scheduler_cpu_check_queues_edit_against_published_source(self):
+        future = concurrent.futures.Future()
+        self.scheduler._validate_on_cpu_and_enqueue(self.req, future)
+        if future.done():
+            self.fail(future.result().reject_reason)
+        item = self.scheduler._ready_q.get_nowait()
+        self.assertEqual(item.source_commit, self.board.current_commit)
+        self.assertIn("return x + 2", self.file.read_text())
+
+    def test_concurrent_readers_preserve_the_evaluator_index(self):
+        self.git("add", self.path)
+        barrier = threading.Barrier(4)
+
+        def check(n):
+            request = PatchRequest(str(n), "agent", "kernel_norm", "norm", "edit",
+                                   edits=[FileEdit(self.path, "forward", "return x + 1", f"return x + {n + 3}")])
+            barrier.wait(timeout=5)
+            return self.runner._validate_candidate_on_cpu(request, {})
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for ok, error in pool.map(check, range(4)):
+                self.assertTrue(ok, error)
+        self.assertEqual(self.git("diff", "--cached", "--name-only").strip(), self.path)
+        self.assertEqual(self.git("show", ":" + self.path), self.file.read_text())
+
+    def test_missing_revision_never_falls_back_to_pending_source(self):
+        self.board.current_commit = "0" * 40
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.runner._validate_candidate_on_cpu(self.req, {})
+
+    def test_preflight_cannot_read_a_link_into_the_unpublished_checkout(self):
+        linked = self.file.with_name("layernorm_alias.py")
+        linked.symlink_to(self.file)
+        self.git("add", str(linked))
+        self.git("commit", "-qm", "alias")
+        self.board.current_commit = self.engine.current_git_head()
+        self.req.edits[0].file_path = linked.relative_to(self.engine.engine_dir).as_posix()
+        ok, error = self.runner._validate_candidate_on_cpu(self.req, {})
+        self.assertFalse(ok)
+        self.assertNotIn("return x + 2", error)
+
+    def test_concurrent_checkout_does_not_change_fifo_for_ready_peers(self):
+        started, release, second_ready = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def validate(req, *args, **kwargs):
+            if req.req_id == "id":
+                started.set()
+                release.wait(5)
+            return True, "", {}
+        put = self.scheduler._ready_q.put
+        def enqueue(item):
+            put(item)
+            if item.req.req_id == "second":
+                second_ready.set()
+        other = PatchRequest("second", "b", "kernel_norm", "norm", "edit",
+                             edits=[FileEdit(self.path, "forward", "return x + 1", "return x + 4")])
+        with patch("redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene", side_effect=validate), \
+             patch.object(self.scheduler._ready_q, "put", side_effect=enqueue):
+            self.scheduler.submit(self.req)
+            self.assertTrue(started.wait(3))
+            self.scheduler.submit(other)
+            self.assertTrue(second_ready.wait(3))
+            release.set()
+            self.scheduler._cpu_pool.shutdown(wait=True)
+        self.assertEqual(self.scheduler._next_ready_item().req.req_id, "id")
+
+    def test_inspect_targets_cannot_reopen_the_mutable_workspace(self):
+        view = self.engine.run_dir / "view"
+        view.mkdir()
+        (view / "link.py").symlink_to(self.file)
+        targets = [{"file": "../engine/" + self.path}, {"file": "link.py"}]
+        self.assertEqual(inspect_source_spans(view, targets), {})

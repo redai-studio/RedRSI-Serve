@@ -25,6 +25,7 @@ from redrsi_serve.board import (
 )
 from redrsi_serve.engine import ResidentSGLangEngine
 from redrsi_serve.governance.roofline import _clean_hypothesis_text
+from redrsi_serve.source_control import published_source_dir
 
 
 def _resolve_acl_verifier():
@@ -293,6 +294,9 @@ class CentralGPUScheduler:
                     self.board.observe_candidate(req.req_id, "submission_failed")
                     view.set_exception(RuntimeError("GPU queue capacity reached; wait for pending results before submitting more work"))
                     return view
+                # Snapshot reads can finish out of order. Preserve FIFO for ready peers of equal cost.
+                self._seq += 1
+                sequence = self._seq
                 consumers = self._consumers[fp] = {}
                 self._pending_futures[fp] = concurrent.futures.Future()
             fut = self._pending_futures[fp]
@@ -343,7 +347,7 @@ class CentralGPUScheduler:
 
         def validate():
             try:
-                self._validate_on_cpu_and_enqueue(req, fut)
+                self._validate_on_cpu_and_enqueue(req, fut, sequence)
             except Exception as exc:
                 # Always settle the caller's future, including compiler/precheck crashes.
                 if not fut.done():
@@ -458,12 +462,14 @@ class CentralGPUScheduler:
         self,
         req: PatchRequest,
         fut: concurrent.futures.Future[AttemptRecord],
+        sequence: Optional[int] = None,
     ) -> None:
         cpu_started = time.monotonic()
         if fut.cancelled():
             return
         # A publication can finish while a CPU check runs. Keep its decision on the original parent.
         with self.board._lock:
+            source_commit = self.board.current_commit
             record = partial(self.board.record_attempt, _fingerprint=self.board.execution_key(req))
             dup_info = self.board.check_duplicate(req)
         stop_now, stop_why = self.board.should_stop()
@@ -488,11 +494,14 @@ class CentralGPUScheduler:
             fut.set_result(rec)
             return
 
+        source_dir = self.engine.engine_dir
+        if req.all_edits():
+            source_dir = published_source_dir(source_dir, self.board.run_dir, source_commit)
         is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
         cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
         ok, err_reason, cand_sources = _resolve_acl_verifier()(
             req,
-            self.engine.engine_dir,
+            source_dir,
             cli_schema=None if is_direct_mode else self.board.cli_schema,
             weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
@@ -522,7 +531,7 @@ class CentralGPUScheduler:
         if hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
-                self.engine.engine_dir,
+                source_dir,
                 engine_kind=str(getattr(self.engine, "engine_kind", "sglang") or "sglang"),
                 candidate_sources=cand_sources,
                 runtime_context=self.board.runtime_context,
@@ -693,9 +702,12 @@ class CentralGPUScheduler:
 
         # Priority: 0 = hot_fast (<0.2s apply, 0s graph recapture), 1 = hot_graph (~4s graph recapture), 2 = cold_restart
         prio = 2 if is_cold else (0 if getattr(req, "resolved_eval_tier", "") == "hot_fast" else 1)
-        with self._seq_lock:
-            self._seq += 1
-            item = _QueuedItem(priority=prio, seq=self._seq, req=req, fut=fut, cpu_precheck_sec=time.monotonic() - cpu_started, source_commit=self.board.current_commit)
+        if sequence is None:
+            with self._seq_lock:
+                self._seq += 1
+                sequence = self._seq
+        item = _QueuedItem(priority=prio, seq=sequence, req=req, fut=fut,
+                           cpu_precheck_sec=time.monotonic() - cpu_started, source_commit=source_commit)
         if self._stop_ev.is_set() or fut.cancelled():
             if is_cold:
                 with self._seq_lock:

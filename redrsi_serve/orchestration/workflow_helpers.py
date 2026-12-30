@@ -397,7 +397,7 @@ def inspect_source_spans(
         if not fp.is_file() and (engine_dir / "python" / raw_f).is_file():
             raw_f = "python/" + raw_f
             fp = engine_dir / raw_f
-        if not fp.is_file():
+        if not fp.is_file() or engine_dir.resolve() not in fp.resolve().parents:
             continue
         try:
             src = fp.read_text(encoding="utf-8", errors="replace")

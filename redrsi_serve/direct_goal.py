@@ -18,6 +18,7 @@ import time
 import uuid
 
 from redrsi_serve.investigator import InvestigationToolbox
+from redrsi_serve.source_control import published_source_dir
 from redrsi_serve.board import PatchRequest, FileEdit, CudaExtensionSpec
 
 
@@ -36,7 +37,11 @@ class DirectGoalRunner:
 
     def run_one_workflow_round(self, stop_ev):
         self.step += 1
-        snapshot = self.board.bare_snapshot_for_direct_goal(self.engine_dir)
+        with self.board._lock:
+            commit = self.board.current_commit
+            snapshot = self.board.bare_snapshot_for_direct_goal(self.engine_dir)
+        source_dir = published_source_dir(self.engine_dir, self.board.run_dir, commit)
+        snapshot['engine_dir'] = str(source_dir)
         snapshot['tool_arguments'] = {
             k: v for k, v in InvestigationToolbox.TOOL_ARGUMENTS.items() if k in _BARE_DIRECT_TOOLS
         }
@@ -81,7 +86,7 @@ class DirectGoalRunner:
                 }
             else:
                 result, _ = InvestigationToolbox(
-                    engine_dir=self.engine_dir,
+                    engine_dir=source_dir,
                     runtime_snapshot=snapshot,
                     micro_probe_fn=None,
                 ).execute_tool(tool_name, proposal.get('args') or {})

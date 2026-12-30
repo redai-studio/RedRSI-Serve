@@ -52,6 +52,7 @@ from redrsi_serve.orchestration.workflow_helpers import (
     parse_inspect_targets,
     summarize_board_breakers_and_ortho,
 )
+from redrsi_serve.source_control import published_source_dir
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
 
 
@@ -109,7 +110,7 @@ class ParallelNestedWorkflowRunner:
         eng_kind = str(getattr(self.scheduler.engine, "engine_kind", "sglang") or "sglang")
         model_path = getattr(self.scheduler.engine, "model_path", pathlib.Path("."))
         dig = build_target_digest(
-            engine_dir=self.engine_dir,
+            engine_dir=published_source_dir(self.engine_dir, self.board.run_dir, current_commit),
             engine_type=eng_kind,
             model_cfg={"path": str(model_path)},
             immutable_keys=list(IMMUTABLE_LAUNCH_KEYS),
@@ -120,13 +121,14 @@ class ParallelNestedWorkflowRunner:
         return dig
 
     def _discover_seed_files(self, snap: Dict[str, Any]) -> List[str]:
+        source_dir = published_source_dir(self.engine_dir, self.board.run_dir, snap["current_commit"])
         vendor = str((snap.get("accelerator_profile") or {}).get("vendor") or "")
         lang_only = bool((snap.get("current_launch") or {}).get("language_only", True))
         acl_globs = ROLE_WRITE_ACLS[self.role]["allowed_file_globs"]
         found: List[str] = []
 
         for rel in self.explicit_files:
-            if (self.engine_dir / rel).is_file() and rel not in found:
+            if (source_dir / rel).is_file() and rel not in found:
                 found.append(rel)
 
         # Runtime-instantiated classes outrank static import candidates. Shared
@@ -139,14 +141,14 @@ class ParallelNestedWorkflowRunner:
                 rel=str(pathlib.Path(item.get("source_file") or "").resolve().relative_to(self.engine_dir.resolve()))
             except ValueError:
                 continue
-            if (self.engine_dir/rel).is_file() and rel not in found and any(_glob_matches(rel,g) for g in acl_globs):
+            if (source_dir/rel).is_file() and rel not in found and any(_glob_matches(rel,g) for g in acl_globs):
                 found.append(rel)
 
         for hp in snap.get("profiler_verified_python_hotpaths") or []:
             rel = str(hp.get("file_path") or "")
             if (
                 rel
-                and (self.engine_dir / rel).is_file()
+                and (source_dir / rel).is_file()
                 and not is_foreign_or_unused_file(rel, vendor=vendor, language_only=lang_only)
                 and any(_glob_matches(rel, g) for g in acl_globs)
                 and rel not in found
@@ -162,7 +164,7 @@ class ParallelNestedWorkflowRunner:
         for rel in role_list:
             if (
                 rel
-                and (self.engine_dir / rel).is_file()
+                and (source_dir / rel).is_file()
                 and not is_foreign_or_unused_file(rel, vendor=vendor, language_only=lang_only)
                 and rel not in found
             ):
@@ -303,6 +305,7 @@ class ParallelNestedWorkflowRunner:
         self,
         req: PatchRequest,
         ortho_info: Dict[str, Any],
+        source_dir: Optional[pathlib.Path] = None,
     ) -> Tuple[bool, str]:
         """Run all fast 0-GPU workflow preflight gates (returns `(ok, detailed_error_for_self_repair)`)."""
         if self.evolver is not None and req.all_edits():
@@ -310,9 +313,11 @@ class ParallelNestedWorkflowRunner:
             if dead_err:
                 return False, dead_err
 
+        if source_dir is None:
+            source_dir = published_source_dir(self.engine_dir, self.board.run_dir, self.board.current_commit)
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
             req,
-            self.engine_dir,
+            source_dir,
             cli_schema=self.board.cli_schema,
             weight_resident_only=self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
@@ -322,7 +327,7 @@ class ParallelNestedWorkflowRunner:
             extra_snip = ""
             if "not found verbatim" in acl_err and req.all_edits():
                 e0 = req.all_edits()[0]
-                snips = inspect_source_spans(self.engine_dir, [{"file": e0.file_path, "symbol": e0.symbol_name}], max_total_chars=8000)
+                snips = inspect_source_spans(source_dir, [{"file": e0.file_path, "symbol": e0.symbol_name}], max_total_chars=8000)
                 if snips:
                     extra_snip = f"\nExact verbatim current source for `{e0.file_path}`:\n{json.dumps(snips, ensure_ascii=False, indent=2)}"
             return False, f"CPU Preflight blocked (warm GPU preserved): {acl_err}{extra_snip}"
@@ -336,7 +341,7 @@ class ParallelNestedWorkflowRunner:
         hot_active = bool(getattr(eng, "_hook_supported", True) or getattr(eng, "_vllm_control_enabled", False))
         cls_res = classify_engine_modification(
             req,
-            self.engine_dir,
+            source_dir,
             engine_kind=str(getattr(eng, "engine_kind", "sglang") or "sglang"),
             candidate_sources=cand_sources,
             runtime_context=self.board.runtime_context,
@@ -412,7 +417,9 @@ class ParallelNestedWorkflowRunner:
                 hot_plugged=self.hot_plugged,
             )
 
-            digest = self._get_or_refresh_digest(str(snap.get("current_commit") or "HEAD"))
+            commit = snap["current_commit"]
+            source_dir = published_source_dir(self.engine_dir, self.board.run_dir, commit)
+            digest = self._get_or_refresh_digest(commit)
             eng = self.scheduler.engine
             acc_prof = getattr(eng, "accelerator_profile", {}) or {}
             wl_diags = compute_workload_vs_launch_diagnostics(
@@ -437,7 +444,7 @@ class ParallelNestedWorkflowRunner:
             for sf in seed_files[:2]:
                 if not any(t["file"] == sf for t in premount_targets):
                     premount_targets.append({"file": sf, "symbol": ""})
-            premounted_hot_sources = inspect_source_spans(self.engine_dir, premount_targets[:3], max_total_chars=12000, max_per_item=4500)
+            premounted_hot_sources = inspect_source_spans(source_dir, premount_targets[:3], max_total_chars=12000, max_per_item=4500)
 
             # Auto-trigger Stagnation Doctor (`self_heal.py`) if >=4 consecutive GPU non-adopts!
             if self.consecutive_gpu_non_adopt >= 4:
@@ -572,7 +579,7 @@ class ParallelNestedWorkflowRunner:
             micro_probe = queued_probe_callback(self.scheduler, self.board, self.agent_id, self.role, snap, stop_ev)
 
             toolbox = InvestigationToolbox(
-                engine_dir=self.engine_dir,
+                engine_dir=source_dir,
                 runtime_snapshot={
                     "accepted_launch": snap.get("current_launch"),
                     "stage_waterfall": snap.get("stage_waterfall"),
@@ -712,7 +719,7 @@ class ParallelNestedWorkflowRunner:
                     if not any(t["file"] == sf for t in req_targets_f):
                         req_targets_f.append({"file": sf, "symbol": ""})
                 editable_sources = inspect_source_spans(
-                    self.engine_dir,
+                    source_dir,
                     req_targets_f[:4],
                     max_total_chars=int(wf_cfg["source_window_total"]),
                     max_per_item=int(wf_cfg["source_window_per_item"]),
@@ -820,7 +827,7 @@ class ParallelNestedWorkflowRunner:
                         req_targets.append({"file": sf, "symbol": ""})
 
                 editable_sources = inspect_source_spans(
-                    self.engine_dir,
+                    source_dir,
                     req_targets[:5],
                     max_total_chars=int(wf_cfg["source_window_total"]),
                     max_per_item=int(wf_cfg["source_window_per_item"]),
@@ -910,7 +917,7 @@ class ParallelNestedWorkflowRunner:
                     )
                     return
 
-                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info)
+                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info, source_dir)
                 if ok_cpu:
                     if repair_idx:
                         self.board.observe_counts("agent_rounds", repaired=1)
