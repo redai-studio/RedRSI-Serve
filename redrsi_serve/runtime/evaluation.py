@@ -108,6 +108,13 @@ def evaluate_full_batch(run_once) -> MeasurementReceipt:
     return evaluate(FullBatchBenchmark(), dispatch)
 
 
+def calibration_score(first, second) -> Tuple[float, float]:
+    """Pool timed trials by their objective denominator (batch drain or Agent P90 TTFT)."""
+    duration = first["latency_ms"] + second["latency_ms"]
+    work = sum(row["output_tok_s"] * row["latency_ms"] for row in (first, second))
+    return round(duration / 2.0, 2), round(work / duration, 2)
+
+
 def byte_exact_evidence(engine, reason: str, tokens, packed: bytes) -> Optional[bool]:
     """Only a complete comparison can establish byte parity across all checked workloads."""
     reference = getattr(engine, "golden_acc_tokens", None)

@@ -54,6 +54,7 @@ from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.publication import restore_files
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
+from redrsi_serve.runtime.evaluation import calibration_score
 from redrsi_serve.runtime.hardware import (
     _ADMIN_KEY,
     _DECODE_ONLY_KEYS,
@@ -655,8 +656,7 @@ class EngineWorkspaceMixin:
                 self.best_wave_ms = round((w1["latency_ms"] + w2["latency_ms"]) / 2.0, 2)
             m1 = sample('full_1',self._run_speed_once)
             m2 = sample('full_2',self._run_speed_once)
-            base_ms = round((m1["latency_ms"] + m2["latency_ms"]) / 2.0, 2)
-            base_tok_s = round((m1["output_tok_s"] + m2["output_tok_s"]) / 2.0, 2)
+            base_ms, base_tok_s = calibration_score(m1, m2)
             e2e_p50_ms=round((m1["e2e_p50_ms"]+m2["e2e_p50_ms"])/2,1)
 
         if collect_profile:

@@ -6,14 +6,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from redrsi_serve.agent_session_bench import session_score
-from redrsi_serve.board import PatchRequest
+from redrsi_serve.async_benchmark import summarize_batch
+from redrsi_serve.board import PatchRequest, SharedOptimizationBoard
 from redrsi_serve.engine import ResidentSGLangEngine
 from redrsi_serve.governance.benchmark import FullBatchBenchmark, Trial
 from redrsi_serve.governance.contracts import MeasurementReceipt, thaw
 from redrsi_serve.governance.gate import Gate, fallback_verdict, teacher_forced_verdict
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
 from redrsi_serve.runtime.evaluation import evaluate, evaluate_full_batch
-from tests._support import make_board
+from redrsi_serve.runtime.workspace import EngineWorkspaceMixin
+from tests._support import make_board, temp_dir
 
 
 def _engine(kind, port):
@@ -78,7 +80,7 @@ class EvaluationDecouplingTests(unittest.TestCase):
         self.assertEqual(gate.decide(MeasurementReceipt({"latency_ms": 10, "error_rate": 0.1})).terminal,
                          "full_slo_rejected")
         self.assertEqual(gate.decide(MeasurementReceipt({"latency_ms": 101, "error_rate": 0})).reason,
-                         "Insufficient full-bench speedup (-1.00% < +0.35%, 101ms vs best 100ms)")
+                         "Insufficient full-bench speedup (-0.99% < +0.35%, 101ms vs best 100ms)")
 
     def test_probe_is_diagnostic_and_matched_wave_retains_its_own_boundary(self):
         gate = Gate(2000, 0.01)
@@ -232,3 +234,74 @@ class AccuracyEvidenceTests(unittest.TestCase):
     def test_unmeasured_precheck_has_no_accuracy_claim(self):
         rec = self.board.record_attempt(self.req, accepted=False, apply_mode="precheck_reject")
         self.assertIsNone(rec.byte_exact_passed)
+
+
+def batch(ms, lengths=(20, 100)):
+    inputs = [([1], length) for length in lengths]
+    rows = [(length, ms, True) for length in lengths]
+    return summarize_batch(inputs, rows, ms / 1000, 64, {}, 0, ms / 1000)
+
+
+class CalibrationMetricsTests(unittest.TestCase):
+    """The reported baseline score must describe the same two timed trials as the Gate."""
+
+    def setUp(self):
+        self.root = temp_dir(self)
+
+    def calibrate(self, first, second):
+        warmup = batch(10)
+        engine = SimpleNamespace(
+            run_dir=self.root, model_path=self.root, engine_kind="fixture", gpu_count=1, gpu_name="cpu",
+            topology_summary="1x", accelerator_profile={}, model_introspection={}, launch_cfg={}, slo_contract={},
+            golden_acc_bytes=b"", golden_probe_inputs=[[1]], total_prefill_tokens=2, speed_requests=2,
+            speed_concurrency=2, speed_output_len=64, prepare_workspace=lambda: {}, start_or_restart_server=Mock(),
+            _lock_verified_golden_reference=Mock(), refresh_accepted_runtime_launch=Mock(),
+            _run_speed_subset=Mock(return_value=warmup), _run_probe_once=Mock(return_value=warmup),
+            _run_speed_once=Mock(side_effect=[warmup, first, second]), current_git_head=lambda: "A",
+        )
+        with patch("redrsi_serve.engine.compute_roofline_bounds", return_value={}):
+            info = EngineWorkspaceMixin.setup_workspace_and_start(engine, collect_profile=False)
+        self.assertEqual(engine._run_speed_once.call_count, 3)
+        return info["baseline_ms"], info["baseline_tok_s"]
+
+    def test_fast_slow_batches_cannot_invert_the_sign_of_an_accepted_gain(self):
+        ms, rate = self.calibrate(batch(100), batch(300))
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        board.set_baseline("A", ms, rate, {}, {})
+        receipt = evaluate_full_batch(lambda: batch(190))
+        self.assertTrue(Gate(ms, 0).decide(receipt).passed)
+        req = PatchRequest("req", "agent", "schedule", "launch", "trial")
+        record = board.record_attempt(req, accepted=True, apply_mode="hot", after_ms=190,
+                                      after_tok_s=receipt.metrics["output_tok_s"], git_commit="B")
+        self.assertEqual(record.speedup_pct, 5.26)
+        self.assertEqual(board.full_dict()["cumulative_speedup_pct"], 5.26)
+        self.assertEqual((ms, rate), (200, 600))
+
+    def test_variable_token_counts_use_total_measured_output_over_total_duration(self):
+        for a, b in ((100, 300), (300, 100)):
+            with self.subTest(ms=a):
+                self.assertEqual(self.calibrate(batch(a, (32, 48)), batch(b, (48, 112))), (200, 600))
+
+    def test_session_score_uses_ttft_and_never_wall_throughput(self):
+        def session(ms, wall):
+            return {"latency_ms": ms, "agent_ttft_p90_ms": ms, "wall_output_tok_s": wall,
+                    "output_tok_s": session_score(120, ms), "e2e_p50_ms": 25, "error_rate": 0}
+        self.assertEqual(self.calibrate(session(300, 12), session(100, 19)), (200, session_score(120, 200)))
+
+
+class SpeedupReportingTests(unittest.TestCase):
+    """Board and full Gate report inverse-latency speedup even without a token score."""
+
+    def test_full_bench_rejection_reports_speedup_and_keeps_threshold(self):
+        verdict = Gate(100, 0).decide(MeasurementReceipt({"latency_ms": 200, "error_rate": 0}))
+        self.assertFalse(verdict.passed)
+        self.assertIn("-50.00% < +0.35%", verdict.reason)
+
+    def test_latency_only_speedup_matches_a_fixed_output_rate_ratio(self):
+        board = make_board(self)
+        board.set_baseline("A", 100, 1000, {}, {})
+        for elapsed, expected in [(50, 100), (200, -50)]:
+            with self.subTest(elapsed=elapsed):
+                req = PatchRequest(str(elapsed), "agent", "schedule", "launch", "trial")
+                row = board.record_attempt(req, accepted=False, apply_mode="hot", after_ms=elapsed)
+                self.assertEqual(row.speedup_pct, expected)

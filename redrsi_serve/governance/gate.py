@@ -68,6 +68,6 @@ class Gate:
         elapsed = metrics["latency_ms"]
         if elapsed <= self.current_best_ms / (1.0 + self.min_gain_pct / 100.0):
             return GateVerdict(True)
-        delta = ((self.current_best_ms - elapsed) / self.current_best_ms) * 100.0
+        delta = ((self.current_best_ms - elapsed) / elapsed) * 100.0
         return GateVerdict(False, f"Insufficient full-bench speedup ({delta:+.2f}% < +{self.min_gain_pct:.2f}%, "
                                   f"{elapsed}ms vs best {self.current_best_ms}ms)", "performance_rejected")

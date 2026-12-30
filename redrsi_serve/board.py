@@ -483,7 +483,7 @@ class SharedOptimizationBoard:
             if after_tok_s and before_tok > 0:
                 speedup_pct = round(((after_tok_s - before_tok) / before_tok) * 100.0, 2)
             elif after_ms and after_ms > 0 and before_ms > 0:
-                speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
+                speedup_pct = round(((before_ms - after_ms) / after_ms) * 100.0, 2)
 
             fp = _fingerprint or self.execution_key(req)
             tel_dict = dict(eval_telemetry or {})
