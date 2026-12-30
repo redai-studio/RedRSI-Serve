@@ -264,6 +264,17 @@ class CentralGPUScheduler:
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
         fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
         fp = req.normalized_fingerprint()
+        self.board.observe_counts("scheduler", submissions=1)
+
+        # Only exceptional futures bypass record_attempt. Never acquire the
+        # scheduler lock here: admission can settle a future while holding it.
+        def observe_unrecorded(done):
+            if done.cancelled() or isinstance(done.exception(), InterruptedError):
+                self.board.observe_candidate(req.req_id, "interrupted")
+            elif done.exception() is not None:
+                self.board.observe_candidate(req.req_id, "submission_failed")
+
+        fut.add_done_callback(observe_unrecorded)
         with self._seq_lock:
             if self._stop_ev.is_set():
                 fut.cancel()
@@ -297,6 +308,17 @@ class CentralGPUScheduler:
     def submit_probe(self, agent_id, role, spec):
         from redrsi_serve.operator_probe import validate_spec
         future=concurrent.futures.Future()
+
+        def observe_probe(done):
+            if done.cancelled():
+                state = "interrupted"
+            elif done.exception() is not None:
+                state = "submission_failed"
+            else:
+                state = "completed" if done.result().get("ok") else "failed"
+            self.board.observe_counts("operator_probes", **{state: 1})
+
+        future.add_done_callback(observe_probe)
         try:
             identity=validate_spec(spec)
         except Exception as exc:
@@ -393,7 +415,8 @@ class CentralGPUScheduler:
         stop_now, stop_why = self.board.should_stop()
         if stop_now or self._stop_ev.is_set():
             rec = self.board.record_attempt(
-                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}"
+                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}",
+                measurement_terminal="interrupted",
             )
             fut.set_result(rec)
             return
@@ -596,7 +619,15 @@ class CentralGPUScheduler:
                 f"Precompiling {req.cuda_extension.ext_name} on CPU",
                 req.target_scope,
             )
-            c_ok, c_err = self.engine.precompile_cuda_extension_on_cpu(req.cuda_extension)
+            compile_start = time.monotonic()
+            try:
+                c_ok, c_err = self.engine.precompile_cuda_extension_on_cpu(req.cuda_extension)
+            except Exception as exc:
+                if not isinstance(exc, InterruptedError):
+                    self.board.observe_candidate(req.req_id, "compile_failed")
+                raise
+            finally:
+                self.board.observe_counts("scheduler", cpu_compile_sec=time.monotonic() - compile_start)
             if not c_ok:
                 if is_cold:
                     with self._seq_lock:
@@ -658,6 +689,8 @@ class CentralGPUScheduler:
                     self._completed_dispatch(item, dispatch_started)
                 continue
             queue_wait_sec = time.monotonic() - item.queued_at
+            self.board.observe_counts("scheduler", dispatched=1, queue_wait_sec=queue_wait_sec,
+                                      cpu_precheck_sec=item.cpu_precheck_sec)
             all_l_keys = (
                 set(req.launch_updates or {})
                 | set(req.prefill_launch_updates or {})
@@ -725,6 +758,7 @@ class CentralGPUScheduler:
                         git_commit=str(res.get("git_commit") or ""),
                         updated_launch=res.get("updated_launch"),
                         eval_telemetry=res.get("eval_telemetry"),
+                        measurement_terminal=res.get("measurement_terminal", ""),
                     )
                     if rec.accepted:
                         print(
@@ -781,7 +815,8 @@ class CentralGPUScheduler:
             except Exception as exc:
                 self.board.set_gpu_lock_state(locked=False, ready_queue_depth=self._ready_q.qsize())
                 rec = self.board.record_attempt(
-                    req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}"
+                    req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}",
+                    measurement_terminal="interrupted" if isinstance(exc, InterruptedError) else "runtime_failed",
                 )
                 if not fut.done():
                     fut.set_result(rec)

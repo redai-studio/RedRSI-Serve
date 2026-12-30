@@ -478,6 +478,7 @@ class EngineHotSwapMixin:
                         else:
                             _rollback_all(mark_server_dirty=True)
                             return {
+                                "measurement_terminal": "apply_failed",
                                 "accepted": False,
                                 "apply_mode": apply_mode,
                                 "unit_test_passed": True,
@@ -513,6 +514,7 @@ class EngineHotSwapMixin:
                             _rollback_all(mark_server_dirty=rec_req, revert_hook=(not untouched and not rec_req))
                             tb_hint = str(info_c.get("traceback") or "")[-300:].strip()
                             return {
+                                "measurement_terminal": "apply_failed",
                                 "accepted": False,
                                 "apply_mode": apply_mode,
                                 "unit_test_passed": True,
@@ -533,6 +535,7 @@ class EngineHotSwapMixin:
             if not acc_ok:
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
+                    "measurement_terminal": "accuracy_rejected",
                     "accepted": False,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
@@ -617,6 +620,7 @@ class EngineHotSwapMixin:
                 tel = _gather_eval_telemetry()
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
+                    "measurement_terminal": "fast_probe_rejected",
                     "accepted": False,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
@@ -632,6 +636,7 @@ class EngineHotSwapMixin:
                 if pre_tel.get("dead_code_warning"):
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
+                        "measurement_terminal": "dead_branch_rejected",
                         "accepted": False,
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
@@ -670,6 +675,7 @@ class EngineHotSwapMixin:
                     tel["wave_ms"] = wave_res["latency_ms"]
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
+                        "measurement_terminal": "wave_rejected",
                         "accepted": False,
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
@@ -685,6 +691,7 @@ class EngineHotSwapMixin:
                     w_delta = ((best_wave - wave_res["latency_ms"]) / best_wave) * 100.0
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
+                        "measurement_terminal": "wave_rejected",
                         "accepted": False,
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
@@ -717,6 +724,7 @@ class EngineHotSwapMixin:
             if s1["error_rate"] > float(self.slo_contract["max_error_rate"]):
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
+                    "measurement_terminal": "full_slo_rejected",
                     "accepted": False,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
@@ -766,6 +774,7 @@ class EngineHotSwapMixin:
             delta_pct = ((current_best_ms - cand_ms) / current_best_ms) * 100.0
             dead_note = f" | {tel['dead_code_warning']}" if tel.get("dead_code_warning") else ""
             return {
+                "measurement_terminal": "performance_rejected",
                 "accepted": False,
                 "apply_mode": apply_mode,
                 "unit_test_passed": True,
@@ -778,6 +787,7 @@ class EngineHotSwapMixin:
             }
 
         except Exception as exc:
+            failed_phase = self._phase_name
             server_alive = False
             if not needs_structural_restart:
                 with contextlib.suppress(Exception):
@@ -794,6 +804,10 @@ class EngineHotSwapMixin:
                 self._server_dirty = True
                 rollback_error = f'{type(rollback_exc).__name__}: {rollback_exc}'
             return {
+                "measurement_terminal": (
+                    "interrupted" if isinstance(exc, InterruptedError) else
+                    "commit_failed" if failed_phase == "commit" else "runtime_failed"
+                ),
                 "accepted": False,
                 "apply_mode": apply_mode,
                 "unit_test_passed": True,

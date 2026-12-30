@@ -59,6 +59,10 @@ class SharedOptimizationBoard:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.board_file = self.run_dir / "shared_board.json"
         self._lock = threading.RLock()
+        # Observations are serialized only for readers of the run directory.
+        # full_dict(), agent snapshots and the policy inputs stay unchanged.
+        self._observations: Dict[str, Any] = {}
+        self._terminal_ids = set()
 
         self.model_name = model_name
         self.gpu_name = gpu_name
@@ -129,6 +133,7 @@ class SharedOptimizationBoard:
             return False
         with self._lock:
             d = json.loads(self.board_file.read_text(encoding="utf-8"))
+            self._observations = dict(d.get("micro_metrics") or {})
             self.started_at = time.time() - float(d.get("wall_sec") or 0.0)
             self.status = "running"
             self.stop_reason = ""
@@ -259,6 +264,22 @@ class SharedOptimizationBoard:
             self.deepseek_live.update(info)
             self._persist_unlocked()
 
+    def observe_counts(self, section: str, **increments: float) -> None:
+        """Accumulate counters in memory; piggyback on the next board write."""
+        with self._lock:
+            counters = self._observations.setdefault(section, {})
+            for name, value in increments.items():
+                counters[name] = counters.get(name, 0) + value
+
+    def observe_candidate(self, req_id: str, terminal: str) -> None:
+        with self._lock:
+            # A CPU worker can finish after cancellation. Keep only the first
+            # terminal for that submission, even if the legacy ledger logs both.
+            if req_id and req_id in self._terminal_ids:
+                return
+            self._terminal_ids.add(req_id)
+            self.observe_counts("candidate_terminals", **{terminal: 1})
+
     def update_agent_status(
         self,
         agent_id: str,
@@ -278,6 +299,8 @@ class SharedOptimizationBoard:
                 detail=self.stop_reason or 'Controller shutdown completed'
                 target=''
             prev = self.agent_live.get(agent_id) or {"submissions": 0, "accepts": 0}
+            if state == "2/6_investigate_s1" and prev.get("state") != state:
+                self.observe_counts("investigations", started=1)
             think_cnt = int(prev.get("think_count") or 0)
             avg_t = float(prev.get("avg_think_sec") or 0.0)
             if think_sec is not None and think_sec > 0:
@@ -392,6 +415,7 @@ class SharedOptimizationBoard:
         git_commit: str = "",
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
+        measurement_terminal: str = "",
     ) -> AttemptRecord:
         with self._lock:
             self._seq += 1
@@ -487,9 +511,17 @@ class SharedOptimizationBoard:
                 (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
             )
 
-            # Preserve every outcome, including failures beyond the TUI's last-30 window.
+            terminal = "accepted" if accepted else measurement_terminal or {
+                "compile_reject": "compile_failed",
+                "precheck_reject": "precheck_rejected",
+                "unit_test_reject": "unit_test_failed",
+                "runtime_error": "runtime_failed",
+            }.get(apply_mode, "unclassified")
+            self.observe_candidate(req.req_id, terminal)
+            # Keep the classification outside AttemptRecord: it feeds the next prompt.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
-                journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+                journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req),
+                                          "measurement_terminal": terminal}, ensure_ascii=False) + "\n")
 
             self._evaluate_stopping_unlocked()
             self._persist_unlocked()
@@ -760,7 +792,9 @@ class SharedOptimizationBoard:
             return
         tmp = self.board_file.with_suffix(".tmp")
         try:
-            tmp.write_text(json.dumps(self.full_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+            payload = self.full_dict()
+            payload["micro_metrics"] = self._observations
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.board_file)
         except OSError:
             pass

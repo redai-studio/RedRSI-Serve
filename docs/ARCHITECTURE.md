@@ -52,6 +52,19 @@ redrsi_serve/
     └── demo.py                     # 0-GPU showcase generator
 ```
 
+## Measurement evidence
+
+The scheduler owns submissions and diagnostic probes. The runtime labels the actual exit from verification. The board persists aggregate counters in `shared_board.json` under `micro_metrics`, outside agent snapshots, evolution inputs and stopping rules.
+
+| Evidence | Counting rule |
+| --- | --- |
+| `investigations`, `operator_probes` | One investigation start per first step. A standalone operator probe has its own outcome, even if it fails or is cancelled. Neither creates a candidate. |
+| `scheduler` | Candidate submissions, dispatches, dispatched queue and CPU precheck seconds. CPU compilation time can overlap other work. |
+| `candidate_terminals` | One terminal per request ID. Submission, precheck, compilation, unit test, application, runtime, commit and interruption failures remain separate. |
+| Verification | Accuracy, FastProbe, inactive code and matched-wave exits precede the full batch. A full-batch SLO rejection differs from insufficient performance. Only a successful commit counts as accepted. |
+
+`attempts.jsonl` records `measurement_terminal` beside each legacy attempt. A cancelled request may have no attempt. Resume carries the counters independently of the recent-rejection window. Older runs without counters have no retrospective coverage. The legacy accepted and rejected ledgers retain their original semantics.
+
 ## Design Principles
 
 1. **Strict Separation of Concerns**:
