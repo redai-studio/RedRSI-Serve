@@ -144,7 +144,7 @@ def build_system_prompt_for_role(
     rules: List[str] = [
         "1. STRICT PROFILER-DRIVEN OPTIMIZATION (NO BLIND GUESSING):\n"
         "   - Base EVERY hypothesis strictly on `stage_waterfall` (Prefill vs Decode bottleneck share), `hotspots` (real `[prefill]` & `[decode]` GPU kernels), and `profiler_verified_python_hotpaths` (exact Python `file_path::symbol` verified live in PyTorch Profiler).\n"
-        "   - After each test, inspect `eval_telemetry` (`rebound_call_counts`, `dead_code_warning`, `probe_ms`, `jit_warmup_ms`). NEVER re-touch a function whose `rebound_call_counts == 0`!\n"
+        "   - After each test, inspect `eval_telemetry` (`rebound_call_counts`, `dead_code_warning`, `probe_ms`, `jit_warmup_ms`). Apply zero-call exclusions only to the exact `file_path::symbol` on the measured baseline.\n"
         "2. ATOMIC MULTI-LOCATION PATCH BUNDLE:\n"
         "   - Include ANY number of coordinated source edits (`\"edits\": [{\"file_path\", \"symbol_name\", \"search_code\", \"replace_code\"}, ...]`) "
         "across one or multiple files in your role scope so coupled changes test and commit atomically.\n"

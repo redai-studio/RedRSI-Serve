@@ -83,7 +83,7 @@ def _resume_protocol(args, board, engine, evolver):
     engine.reference_pack = (args.reference_pack or saved.get("reference_pack_path")
                              or str(board.run_dir / "reference_pack.json"))
     if evolver is not None:
-        evolver.restore_from_existing(board.workflow_evolution)
+        evolver.restore_from_existing(board.workflow_evolution, current_commit=board.current_commit)
         board.workflow_evolution = evolver.summary_dict()
     elif board.workflow_evolution or (board.run_dir / "workflow_evolution_state.json").exists():
         raise ValueError("Cannot discard existing workflow evolution state")

@@ -721,6 +721,7 @@ class SharedOptimizationBoard:
                     hp for hp in all_py_hot
                     if any(_glob_matches(str(hp.get("file_path") or ""), g) for g in (ROLE_WRITE_ACLS.get(requesting_role, {}).get("allowed_file_globs") or []))
                 ][:14]
+            last_publish = self.accepted_ledger[-1].seq_id if self.accepted_ledger else 0
             snap_out: Dict[str, Any] = {
                 "model_name": self.model_name,
                 "gpu_name": self.gpu_name,
@@ -769,6 +770,11 @@ class SharedOptimizationBoard:
                     for r in self.rejected_ledger[-35:]
                     if "Cold-restart rate gate" not in r.reject_reason
                     and "unrecognized arguments: ----" not in r.reject_reason
+                    # These entries are prompt exclusions, not the historical ledger.
+                    and not (r.seq_id < last_publish and (
+                        self.gpu_rejections.get(r.seq_id) == "dead_branch_rejected"
+                        or (self.gpu_rejections.get(r.seq_id) in (None, "unclassified")
+                            and (r.eval_telemetry or {}).get("dead_code_warning"))))
                 ][-25:],
                 "your_allowed_acl": {
                     "engine_internal_only": self.engine_internal_only,

@@ -219,7 +219,7 @@ class ResidentEngineSlot:
                 else:
                     return ApplyFailure(f"Hot sched update failed: {error}", True)
         if update.sources:
-            modules = [{"module_name": e._file_to_module_name(path), "new_source": source,
+            modules = [{"file_path": path, "module_name": e._file_to_module_name(path), "new_source": source,
                         "original_source": originals[(e.engine_dir / path).resolve()].decode("utf-8")}
                        for path, source in update.sources.items()]
             ok, info = e._send_hook_cmd({

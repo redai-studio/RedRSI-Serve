@@ -304,10 +304,12 @@ class ParallelNestedWorkflowRunner:
         req: PatchRequest,
         ortho_info: Dict[str, Any],
         source_dir: Optional[pathlib.Path] = None,
+        *, source_commit: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """Run all fast 0-GPU workflow preflight gates (returns `(ok, detailed_error_for_self_repair)`)."""
-        if self.evolver is not None and req.all_edits():
-            dead_err = self.evolver.check_dead_symbol_preflight(req.all_edits())
+        current = self.board.current_commit
+        if self.evolver is not None and req.all_edits() and source_commit in (None, current):
+            dead_err = self.evolver.check_dead_symbol_preflight(req.all_edits(), current_commit=current)
             if dead_err:
                 return False, dead_err
 
@@ -501,6 +503,7 @@ class ParallelNestedWorkflowRunner:
                     self.agent_id,
                     self.role,
                     agent_mode=self.agent_mode,
+                    current_commit=commit,
                     ready_q_depth=int(gl_live.get("ready_queue_depth") or 0),
                     no_ready_streak_sec=float(sched_live.get("no_ready_streak_sec") or 0.0),
                 )
@@ -916,7 +919,7 @@ class ParallelNestedWorkflowRunner:
                     )
                     return
 
-                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info, source_dir)
+                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info, source_dir, source_commit=commit)
                 if ok_cpu:
                     if repair_idx:
                         self.board.observe_counts("agent_rounds", repaired=1)

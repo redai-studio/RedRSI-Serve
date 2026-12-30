@@ -52,7 +52,8 @@ class WorkflowAndFleetEvolver:
         self._lock = threading.Lock()
 
         self.generation: int = 1
-        self.dead_symbols: Dict[str, str] = {}  # symbol_tag -> reason
+        self.dead_symbols: Dict[str, str] = {}  # relative path::qualified symbol -> reason
+        self._dead_symbols_commit = ""
         self.evolved_guardrails: List[str] = []
         self.synergy_clues: List[str] = []
         self.agent_stats: Dict[str, Dict[str, Any]] = {}
@@ -64,7 +65,7 @@ class WorkflowAndFleetEvolver:
     # Persistence & Snapshot
     # ------------------------------------------------------------------
 
-    def restore_from_existing(self, summary: Dict[str, Any]) -> None:
+    def restore_from_existing(self, summary: Dict[str, Any], *, current_commit: Optional[str] = None) -> None:
         """Restore the full policy before starting workers. The board summary is truncated."""
         generation = int(summary.get("generation", 1))
         if not self.state_file.exists():
@@ -80,6 +81,12 @@ class WorkflowAndFleetEvolver:
             if type(state.get(key)) is not type(getattr(self, key)):
                 raise ValueError(f"Invalid workflow state: {key}")
             setattr(self, key, state[key])
+
+        # Pre-scope snapshots cannot establish where or when a symbol was inactive.
+        self._dead_symbols_commit = state.get("dead_symbols_commit") or ""
+        if not self._dead_symbols_commit or current_commit not in (None, self._dead_symbols_commit):
+            self.dead_symbols.clear()
+        self.evolved_guardrails = [r for r in self.evolved_guardrails if not r.startswith("Dead-Branch Ban:")]
 
     def summary_dict(self) -> Dict[str, Any]:
         with self._lock:
@@ -103,6 +110,7 @@ class WorkflowAndFleetEvolver:
                 "generation": self.generation,
                 "bounds": {"min_agents": self.min_agents, "max_agents": self.max_agents},
                 "dead_symbols": self.dead_symbols,
+                "dead_symbols_commit": self._dead_symbols_commit,
                 "evolved_guardrails": self.evolved_guardrails,
                 "synergy_clues": self.synergy_clues,
                 "agent_stats": self.agent_stats,
@@ -133,6 +141,7 @@ class WorkflowAndFleetEvolver:
         role: str,
         *,
         agent_mode: str = "parallel",
+        current_commit: Optional[str] = None,
         ready_q_depth: int = 0,
         no_ready_streak_sec: float = 0.0,
     ) -> Dict[str, Any]:
@@ -140,7 +149,8 @@ class WorkflowAndFleetEvolver:
         with self._lock:
             st = self.agent_stats.get(agent_id) or {}
             precision_rounds_left = int(st.get("precision_rounds_left") or 0)
-            dead_syms = sorted(self.dead_symbols.keys())[-16:]
+            dead_syms = (sorted(self.dead_symbols)[-16:]
+                         if current_commit in (None, self._dead_symbols_commit) else [])
             guardrails = list(self.evolved_guardrails[-8:])
             clues = list(self.synergy_clues[-6:])
             gen = self.generation
@@ -181,12 +191,12 @@ class WorkflowAndFleetEvolver:
             "synergy_clues": clues,
         }
 
-    def check_dead_symbol_preflight(self, edits: List[Any]) -> Optional[str]:
-        """0ms CPU block if EVERY edited `module:symbol` was already proven to have 0 runtime calls."""
+    def check_dead_symbol_preflight(self, edits: List[Any], *, current_commit: Optional[str] = None) -> Optional[str]:
+        """Block only when every edited definition was inactive on this revision."""
         if not edits:
             return None
         with self._lock:
-            if not self.dead_symbols:
+            if not self.dead_symbols or current_commit not in (None, self._dead_symbols_commit):
                 return None
             matched: List[str] = []
             for e in edits:
@@ -194,15 +204,10 @@ class WorkflowAndFleetEvolver:
                 sym = str(getattr(e, "symbol_name", "") or "").strip()
                 if not fp or not sym:
                     return None
-                mod_short = pathlib.Path(fp).stem
-                key1 = f"{mod_short}:{sym}"
-                key2 = f"{fp}::{sym}"
-                if key1 in self.dead_symbols:
-                    matched.append(key1)
-                elif key2 in self.dead_symbols:
-                    matched.append(key2)
-                else:
+                key = f"{fp}::{sym}"
+                if key not in self.dead_symbols:
                     return None
+                matched.append(key)
             if matched:
                 return (
                     f"Evolved Dead-Symbol Guardrail blocked `{matched}` in 0ms: prior profiler/hook telemetry proved "
@@ -260,6 +265,9 @@ class WorkflowAndFleetEvolver:
                 "Cold-restart rate gate", "Duplicate patch", "No effective runtime change"))
         with self._lock:
             st = self.agent_stats.setdefault(agent_id, {"role": role})
+            if accepted or current_commit != self._dead_symbols_commit:
+                self.dead_symbols.clear()
+                self._dead_symbols_commit = current_commit
             if accepted or gpu_rejected:
                 st["consecutive_preflight_blocks"] = 0
                 if int(st.get("precision_rounds_left") or 0) > 0:
@@ -292,21 +300,24 @@ class WorkflowAndFleetEvolver:
                 if gpu_rejected:
                     st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
 
-                # Harvest 0-call dead symbols so NO agent repeats them!
                 call_counts = tel.get("rebound_call_counts") or {}
-                if gpu_rejected and isinstance(call_counts, dict) and call_counts:
-                    dead_now = [sym for sym, cnt in call_counts.items() if int(cnt or 0) == 0]
-                    if dead_now and len(dead_now) == len(call_counts):
+                if gpu_rejected and current_commit and isinstance(call_counts, dict) and call_counts:
+                    if all(type(n) is int and n == 0 for n in call_counts.values()):
                         st["dead_hits"] = int(st.get("dead_hits") or 0) + 1
                         added = []
-                        for ds in dead_now:
+                        for ds in call_counts:
+                            if "::" not in ds:
+                                # Legacy single-file hooks supplied just stem:symbol.
+                                path, sep, symbol = target_scope.partition("::")
+                                if not sep or ds != f"{pathlib.Path(path).stem}:{symbol}":
+                                    continue
+                                ds = target_scope
                             if ds not in self.dead_symbols:
                                 self.dead_symbols[ds] = f"0 runtime calls in #{target_scope}"
                                 added.append(ds)
                         if added:
                             self.generation += 1
                             msg = f"Blacklisted dead symbol(s) {added} (0 runtime/capture calls) across all agents."
-                            self.evolved_guardrails.append(f"Dead-Branch Ban: Never edit {added} (verified 0 runtime calls).")
                             self._record_event_unlocked("dead_symbol_blacklisted", msg, {"symbols": added, "agent_id": agent_id})
 
                 if "Hot module deletion/replacement" in (reject_reason or ""):

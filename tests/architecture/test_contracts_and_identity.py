@@ -1,20 +1,27 @@
 """Immutable execution contracts and the scope of measurement evidence."""
 
 import json
+import sys
 import tempfile
 import threading
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from redrsi_serve import sglang_hot_hook as hook, vllm_worker_extension as vllm
 from redrsi_serve.board import SharedOptimizationBoard
+from redrsi_serve.engine import ResidentSGLangEngine
 from redrsi_serve.governance.contracts import (
     AttemptRecord, Candidate, CudaExtensionSpec, ExecutionIdentity, FileEdit,
     GateVerdict, MeasurementReceipt, PatchRequest, Snapshot,
 )
+from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+from redrsi_serve.run import _resume_protocol
+from redrsi_serve.runtime.slot import ResidentEngineSlot
+from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 
 
 class ImmutableContractsTests(unittest.TestCase):
@@ -315,3 +322,150 @@ class SharedMeasurementTests(unittest.TestCase):
         self.assertEqual(len(self.scheduler._pending_futures), 2)
         self.scheduler.stop(True)
         self.assertTrue(first.cancelled() and second.cancelled())
+
+
+class DeadSymbolScopeTests(unittest.TestCase):
+    """Zero calls are evidence about one definition on one published revision."""
+
+    left = "python/sglang/image/unit.py"
+    right = "python/sglang/language/unit.py"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ev = WorkflowAndFleetEvolver(self.root)
+        self.edit = FileEdit(self.left, "Layer.forward", "return 0", "return 1")
+
+    def record(self, counts, commit="A", accepted=False, target="layer"):
+        self.ev.record_attempt_outcome(
+            agent_id="agent", role="model_layer", target_scope=target,
+            accepted=accepted, speedup_pct=0, after_tok_s=None, current_commit=commit,
+            reject_reason="" if accepted else "Dead-branch fast reject",
+            eval_telemetry={"rebound_call_counts": counts},
+        )
+
+    def test_slot_keeps_identical_names_separate_in_both_worker_protocols(self):
+        original = "class Layer:\n    def forward(self): return 0\ndef run(): return 0\n"
+        for backend in ("sglang", "vllm"):
+            with self.subTest(backend=backend), patch.dict(sys.modules), \
+                    patch.object(hook, "_ACTIVE_BACKUP", None), patch.object(hook, "_GRAPH_DIRTY", False), \
+                    patch.object(vllm, "_VLLM_ACTIVE_RESTORERS", []), \
+                    patch.object(hook, "_CALL_COUNTS", {}), patch.object(hook, "_EAGER_CALL_COUNTS", {}):
+                e = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
+                e.engine_dir = self.root
+                e.launch_cfg, e.env_overrides, e.prefill_overrides, e.decode_overrides = {}, {}, {}, {}
+                e._eval_phase = lambda phase: None
+                e.requires_structural_reload = lambda *a, **kw: False
+                e._needs_decode_graph_recapture = lambda *a: False
+
+                def send(cmd, **kwargs):
+                    if backend == "sglang":
+                        return True, hook._apply_hot_code(None, cmd)
+                    return True, vllm.RSIWorkerExtension()._hot_code_vllm(cmd)
+
+                e._send_hook_cmd = send
+                sources, originals = {}, {}
+                for path in (self.left, self.right):
+                    name = e._file_to_module_name(path)
+                    module = sys.modules[name] = ModuleType(name)
+                    exec(original, module.__dict__)
+                    originals[(self.root / path).resolve()] = original.encode()
+                    sources[path] = original.replace("return 0", "return 1")
+                slot = ResidentEngineSlot(e)
+                update = slot.plan(PatchRequest("id", "agent", "model_layer", "x", "patch"), sources)
+                self.assertIsNone(slot.apply(update, originals))
+                module.Layer().forward()
+                module.run()
+                self.assertEqual(hook._CALL_COUNTS, {
+                    f"{path}::{symbol}": n for path, n in ((self.left, 0), (self.right, 1))
+                    for symbol in ("Layer.forward", "run")
+                })
+
+    def test_legacy_short_label_only_blocks_its_matching_path(self):
+        self.record({"unit:Layer.forward": 0}, target=self.left + "::Layer.forward")
+        other = FileEdit(self.right, "Layer.forward")
+        self.assertIsNotNone(self.ev.check_dead_symbol_preflight([self.edit]))
+        self.assertIsNone(self.ev.check_dead_symbol_preflight([other]))
+        self.assertIsNone(self.ev.check_dead_symbol_preflight([self.edit, other]))
+
+    def test_unattributed_legacy_counter_cannot_ban_an_unrelated_file(self):
+        self.record({"unit:Layer.forward": 0})
+        self.assertIsNone(self.ev.check_dead_symbol_preflight([self.edit]))
+
+    def test_publication_expires_preflight_and_prompt_bans(self):
+        self.record({self.left + "::Layer.forward": 0})
+        self.assertTrue(self.ev.check_dead_symbol_preflight([self.edit]))
+        self.record({}, commit="B", accepted=True)
+        self.assertIsNone(self.ev.check_dead_symbol_preflight([self.edit]))
+        cfg = self.ev.get_agent_workflow_config("agent", "model_layer")
+        self.assertFalse(cfg["dead_symbols"])
+        self.assertFalse(any("Layer.forward" in rule for rule in cfg["evolved_guardrails"]))
+
+    def test_agent_ledger_expires_only_the_stale_dead_branch_exclusion(self):
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        board.set_baseline("A", 100, 1000, {}, {})
+
+        def attempt(name, **opts):
+            req = PatchRequest(name, "agent", "model_layer", self.left, name, edits=[self.edit])
+            return board.record_attempt(req, apply_mode="hot_code", **opts)
+
+        def exclusions():
+            return [r["seq_id"] for r in board.snapshot_for_agent("model_layer")["rejected_blacklist"]]
+
+        dead = dict(accepted=False, measurement_terminal="dead_branch_rejected",
+                    eval_telemetry={"rebound_call_counts": {self.left + "::Layer.forward": 0}})
+        attempt("inactive", **dead)
+        attempt("accuracy", accepted=False, measurement_terminal="accuracy_rejected")
+        attempt("legacy", accepted=False, eval_telemetry={"dead_code_warning": "0 calls"})
+        self.assertEqual(exclusions(), [1, 2, 3])
+        attempt("promote", accepted=True, git_commit="B", after_ms=90, after_tok_s=1100)
+        attempt("still inactive", **dead)
+        self.assertEqual(exclusions(), [2, 5])
+        self.assertEqual([r.seq_id for r in board.rejected_ledger], [1, 2, 3, 5])
+
+    def test_prior_policy_cannot_block_between_board_publish_and_policy_refresh(self):
+        self.record({self.left + "::Layer.forward": 0})
+        cfg = self.ev.get_agent_workflow_config("agent", "model_layer", current_commit="B")
+        self.assertFalse(cfg["dead_symbols"])
+        runner = ParallelNestedWorkflowRunner.__new__(ParallelNestedWorkflowRunner)
+        runner.board = SimpleNamespace(current_commit="B", cli_schema={}, engine_internal_only=False,
+                                       weight_resident_only=False)
+        runner.evolver = self.ev
+        req = PatchRequest("id", "agent", "model_layer", "unit", "test", edits=[self.edit])
+        with patch("redrsi_serve.nested_workflow.verify_role_write_acl_and_hygiene",
+                   return_value=(False, "later ACL", {})) as verify:
+            runner._validate_candidate_on_cpu(req, {}, self.root)
+            verify.assert_called_once()
+            self.record({self.left + "::Layer.forward": 0}, commit="B")
+            runner._validate_candidate_on_cpu(req, {}, self.root, source_commit="A")
+            self.assertEqual(verify.call_count, 2)
+
+    def test_resume_reuses_only_proven_same_revision(self):
+        self.record({self.left + "::Layer.forward": 0})
+        args = SimpleNamespace(agent_mode="parallel", max_minutes=30, min_gain_pct=0.35, reference_pack="")
+        engine = SimpleNamespace(slo_contract={}, engine_kind="sglang")
+        (self.root / "search_protocol.json").write_text(json.dumps(dict(
+            baseline_commit="A", agent_mode="parallel", engine_internal_only=False, workload={},
+            search_started_ts=1, search_budget_minutes=30, reference_pack_sha256="frozen")))
+        for commit in ["A", "B"]:
+            with self.subTest(commit=commit):
+                resumed = WorkflowAndFleetEvolver(self.root)
+                board = SimpleNamespace(run_dir=self.root, current_commit=commit, base_commit="A",
+                                        accepted_ledger=[SimpleNamespace(git_commit=commit, eval_telemetry={})],
+                                        workflow_evolution=self.ev.summary_dict(), engine_internal_only=False)
+                _resume_protocol(args, board, engine, resumed)
+                self.assertEqual(bool(resumed.check_dead_symbol_preflight([self.edit])), commit == "A")
+
+    def test_pre_migration_ledger_preserves_unrelated_policy_without_global_ban(self):
+        self.ev.evolved_guardrails.extend(["keep", "Dead-Branch Ban: Never edit ['unit:Layer.forward']"])
+        self.ev.record_preflight_block("agent", "model_layer", "example")
+        data = json.loads(self.ev.state_file.read_text())
+        data.pop("dead_symbols_commit", None)
+        data["dead_symbols"] = {"unit:Layer.forward": "0 calls"}
+        self.ev.state_file.write_text(json.dumps(data))
+        resumed = WorkflowAndFleetEvolver(self.root)
+        resumed.restore_from_existing(self.ev.summary_dict())
+        self.assertFalse(resumed.check_dead_symbol_preflight([self.edit]))
+        self.assertEqual(resumed.evolved_guardrails, ["keep"])
+        self.assertEqual(resumed.agent_stats, self.ev.agent_stats)

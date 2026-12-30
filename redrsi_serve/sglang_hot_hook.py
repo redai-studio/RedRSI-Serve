@@ -105,6 +105,12 @@ def _callables_semantically_identical(fn_a: Any, fn_b: Any) -> bool:
     )
 
 
+def _symbol_prefix(entry: Dict[str, str]) -> str:
+    # Production slots pass the exact path. A module-only bundle must keep its package.
+    path = entry.get("file_path")
+    return f"{path}::" if path else f"{entry['module_name']}:"
+
+
 def _wrap_callable_with_counter(fn: Any, sym_key: str) -> Any:
     """Wrap a pure Python function with a lightweight C-speed execution counter (tracks graph-capture + eager calls)."""
     if type(fn) in (classmethod, staticmethod):
@@ -483,6 +489,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
     try:
         for m_entry in modules_payload:
             mod_name = str(m_entry["module_name"])
+            sym_prefix = _symbol_prefix(m_entry) if cmd.get("modules") else f"{mod_name.rsplit('.', 1)[-1]}:"
             new_source = str(m_entry["new_source"])
             mod = sys.modules.get(mod_name)
             if mod is None:
@@ -516,7 +523,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
                             continue
                         if _callables_semantically_identical(prev_attr, attr_v):
                             continue
-                        sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}.{attr_k}"
+                        sym_tag = f"{sym_prefix}{name}.{attr_k}"
                         wrapped_attr = _wrap_callable_with_counter(attr_v, sym_tag)
                         try:
                             setattr(old_val, attr_k, wrapped_attr)
@@ -538,7 +545,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
 
                 if _callables_semantically_identical(old_val, new_val):
                     continue
-                sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}"
+                sym_tag = f"{sym_prefix}{name}"
                 bound_val = _wrap_callable_with_counter(new_val, sym_tag)
                 mod.__dict__[name] = bound_val
                 rebound_symbols.append(sym_tag)

@@ -166,6 +166,7 @@ class RSIWorkerExtension:
         try:
             for m_entry in modules_payload:
                 mod_name = str(m_entry["module_name"])
+                sym_prefix = _hh._symbol_prefix(m_entry)
                 new_source = str(m_entry["new_source"])
                 mod = sys.modules.get(mod_name)
                 if mod is None:
@@ -197,7 +198,7 @@ class RSIWorkerExtension:
                             prev_attr = old_val.__dict__.get(attr_k)
                             if prev_attr is attr_v:
                                 continue
-                            sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}.{attr_k}"
+                            sym_tag = f"{sym_prefix}{name}.{attr_k}"
                             wrapped_attr = _wrap_callable_with_counter(attr_v, sym_tag)
                             try:
                                 setattr(old_val, attr_k, wrapped_attr)
@@ -218,7 +219,7 @@ class RSIWorkerExtension:
                             restorers.append(_restore_cls)
                         continue
 
-                    sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}"
+                    sym_tag = f"{sym_prefix}{name}"
                     bound_val = _wrap_callable_with_counter(new_val, sym_tag)
                     mod.__dict__[name] = bound_val
                     rebound_symbols.append(sym_tag)
