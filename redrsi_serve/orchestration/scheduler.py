@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import json
 import pathlib
 import queue
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,6 +24,7 @@ from redrsi_serve.board import (
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.governance.roofline import _clean_hypothesis_text
 
 
 def _resolve_acl_verifier():
@@ -71,7 +73,7 @@ class CentralGPUScheduler:
 
         self._cpu_pool = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="cpu-acl")
         self._ready_q: queue.PriorityQueue[_QueuedItem] = queue.PriorityQueue()
-        self._pending_fingerprints: set[str] = set()
+        self._consumers: Dict[str, Dict[str, Tuple[PatchRequest, concurrent.futures.Future]]] = {}
         self._pending_futures: Dict[str, concurrent.futures.Future] = {}
         self._seq_lock = threading.Lock()
         self._seq = 0
@@ -273,36 +275,72 @@ class CentralGPUScheduler:
             self._gpu_thread.join()
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
-        fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
+        """Each caller owns a cancellable view. Only the physical job owns the transaction."""
+        view = concurrent.futures.Future()
         fp = self.board.execution_key(req)
-        self.board.observe_counts("scheduler", submissions=1)
-
-        # Only exceptional futures bypass record_attempt. Never acquire the
-        # scheduler lock here: admission can settle a future while holding it.
-        def observe_unrecorded(done):
-            if done.cancelled() or isinstance(done.exception(), InterruptedError):
-                self.board.observe_candidate(req.req_id, "interrupted")
-            elif done.exception() is not None:
-                self.board.observe_candidate(req.req_id, "submission_failed")
-
-        fut.add_done_callback(observe_unrecorded)
         with self._seq_lock:
+            consumers = self._consumers.get(fp)
+            if consumers is not None and req.req_id in consumers:
+                view.set_exception(RuntimeError("Candidate already pending; wait for its GPU result"))
+                return view
+            self.board.observe_counts("scheduler", submissions=1)
             if self._stop_ev.is_set():
-                fut.cancel()
-                return fut
-            if fp in self._pending_fingerprints:
-                fut.set_exception(RuntimeError("Candidate already pending; wait for its GPU result"))
-                return fut
-            if len(self._pending_futures) >= self.max_pending_requests:
-                fut.set_exception(RuntimeError('GPU queue capacity reached; wait for pending results before submitting more work'))
-                return fut
-            self._pending_fingerprints.add(fp)
-            self._pending_futures[fp] = fut
-        def release(_future):
+                self.board.observe_candidate(req.req_id, "interrupted")
+                view.cancel()
+                return view
+            if consumers is None:
+                if len(self._pending_futures) >= self.max_pending_requests:
+                    self.board.observe_candidate(req.req_id, "submission_failed")
+                    view.set_exception(RuntimeError("GPU queue capacity reached; wait for pending results before submitting more work"))
+                    return view
+                consumers = self._consumers[fp] = {}
+                self._pending_futures[fp] = concurrent.futures.Future()
+            fut = self._pending_futures[fp]
+            first = not consumers
+            consumers[req.req_id] = (req, view)
+
+        def detach(done):
+            if not done.cancelled():
+                return
             with self._seq_lock:
-                self._pending_fingerprints.discard(fp)
-                self._pending_futures.pop(fp, None)
-        fut.add_done_callback(release)
+                if self._consumers.get(fp) is not consumers or fut.running() or fut.done():
+                    return
+                if not all(v.cancelled() for _, v in consumers.values()):
+                    return
+                del self._consumers[fp], self._pending_futures[fp]
+            fut.cancel()
+
+        view.add_done_callback(detach)
+        if not first:
+            return view
+
+        def deliver(done):
+            with self._seq_lock:
+                if self._consumers.get(fp) is consumers:
+                    del self._consumers[fp], self._pending_futures[fp]
+            for owner, result in consumers.values():
+                if done.cancelled():
+                    self.board.observe_candidate(owner.req_id, "interrupted")
+                    result.cancel()
+                elif done.exception() is not None:
+                    error = done.exception()
+                    terminal = "interrupted" if isinstance(error, InterruptedError) else "submission_failed"
+                    self.board.observe_candidate(owner.req_id, terminal)
+                    if result.set_running_or_notify_cancel():
+                        result.set_exception(error)
+                else:
+                    waiting = result.set_running_or_notify_cancel()
+                    if owner is not req:
+                        self.board.observe_candidate(owner.req_id, "shared_result" if waiting else "interrupted")
+                    if waiting:
+                        rec = done.result()
+                        result.set_result(replace(rec, req_id=owner.req_id, agent_id=owner.agent_id,
+                                                  target_scope=owner.target_scope,
+                                                  hypothesis=_clean_hypothesis_text(owner.hypothesis),
+                                                  eval_telemetry=copy.deepcopy(rec.eval_telemetry)))
+
+        fut.add_done_callback(deliver)
+
         def validate():
             try:
                 self._validate_on_cpu_and_enqueue(req, fut)
@@ -313,8 +351,9 @@ class CentralGPUScheduler:
         try:
             self._cpu_pool.submit(validate)
         except Exception as exc:
-            fut.set_exception(exc)
-        return fut
+            if not fut.done():
+                fut.set_exception(exc)
+        return view
 
     def submit_probe(self, agent_id, role, spec):
         from redrsi_serve.operator_probe import validate_spec
@@ -793,7 +832,7 @@ class CentralGPUScheduler:
                             flush=True,
                         )
                     else:
-                        short_rej = str(rec.reject_reason or "").splitlines()[0][:120]
+                        short_rej = str(rec.reject_reason or "").partition("\n")[0][:120]
                         print(
                             f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} REJECTED] "
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",

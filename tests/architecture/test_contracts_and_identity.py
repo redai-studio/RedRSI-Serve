@@ -1,11 +1,13 @@
 """Immutable execution contracts and the scope of measurement evidence."""
 
+import json
 import tempfile
+import threading
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.governance.contracts import (
@@ -191,3 +193,125 @@ class MeasurementIdentityTests(unittest.TestCase):
         self.engine._server_dirty = True
         self.board.update_scheduler_state({"ready": ["other"]})
         self.assertIsNotNone(self.board.check_duplicate(self.req))
+
+
+class SharedMeasurementTests(unittest.TestCase):
+    """Real scheduler queue with a blocked transaction, no GPU or timing races."""
+
+    def setUp(self):
+        self.board = _measurement_board(self, "a", {})
+        self.started, self.release = threading.Event(), threading.Event()
+        self.req = PatchRequest("one", "a", "schedule", "slot", "idea",
+                                launch_updates={"chunked_prefill_size": 4096})
+        self.other = replace(self.req, req_id="two", agent_id="b", target_scope="second")
+        self.apply = Mock(side_effect=self.run_measurement)
+        engine = SimpleNamespace(engine_dir=self.board.run_dir, apply_verify_and_commit_or_revert=self.apply)
+        self.scheduler = CentralGPUScheduler(engine, self.board)
+        acl = patch("redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene",
+                    return_value=(True, "", {}))
+        self.acl = acl.start()
+        self.addCleanup(acl.stop)
+        self.addCleanup(self.scheduler.stop, True)
+        self.addCleanup(self.release.set)
+
+    def run_measurement(self, **kwargs):
+        self.started.set()
+        self.assertTrue(self.release.wait(5))
+        return dict(accepted=False, apply_mode="hot_sched", after_ms=102, after_tok_s=980,
+                    measurement_terminal="performance_rejected", eval_telemetry={"rows": [102]})
+
+    def pair(self):
+        self.scheduler.start()
+        first = self.scheduler.submit(self.req)
+        self.assertTrue(self.started.wait(3))
+        second = self.scheduler.submit(self.other)
+        return first, second
+
+    def test_concurrent_consumers_share_one_receipt_with_independent_attribution(self):
+        self.scheduler.max_pending_requests = 1
+        a, b = self.pair()
+        self.release.set()
+        left, right = a.result(3), b.result(3)
+        self.assertEqual((left.req_id, right.req_id, right.agent_id, right.target_scope), ("one", "two", "b", "second"))
+        self.assertEqual((left.fingerprint, left.seq_id, left.after_ms), (right.fingerprint, right.seq_id, 102))
+        right.eval_telemetry["rows"].append(1)
+        self.assertEqual(left.eval_telemetry["rows"], [102])
+        self.assertEqual(self.apply.call_count, 1)
+        self.assertEqual(len(self.board.rejected_ledger), 1)
+        self.scheduler.stop(True)
+        self.board.finalize_shutdown()
+        gate = json.loads(self.board.board_file.read_text())["micro_gate"]
+        self.assertEqual(gate["formal_trials"], 1)
+        self.assertTrue(gate["checks"]["terminal_balance"])
+
+    def test_single_rejection_without_optional_prose_is_recorded_once(self):
+        self.scheduler.start()
+        self.release.set()
+        rec = self.scheduler.submit(self.req).result(3)
+        self.assertEqual((rec.after_ms, len(self.board.rejected_ledger)), (102, 1))
+
+    def test_accepted_receipt_publishes_only_once(self):
+        def accept(**kwargs):
+            return dict(self.run_measurement(**kwargs), accepted=True, after_ms=97, after_tok_s=1030,
+                        git_commit="b", byte_exact_passed=True, measurement_terminal="accepted")
+        self.apply.side_effect = accept
+        a, b = self.pair()
+        self.release.set()
+        self.assertEqual([f.result(3).git_commit for f in (a, b)], ["b", "b"])
+        self.assertEqual((self.board.current_commit, len(self.board.accepted_ledger)), ("b", 1))
+        self.assertEqual(self.apply.call_count, 1)
+
+    def test_first_can_detach_without_cancelling_the_follower(self):
+        a, b = self.pair()
+        self.assertTrue(a.cancel())
+        self.release.set()
+        self.assertEqual(b.result(3).after_ms, 102)
+        self.assertTrue(a.cancelled())
+        self.assertEqual(self.apply.call_count, 1)
+
+    def test_follower_can_detach_without_cancelling_the_first(self):
+        a, b = self.pair()
+        self.assertTrue(b.cancel())
+        self.release.set()
+        self.assertEqual(a.result(3).after_ms, 102)
+        self.assertEqual(self.apply.call_count, 1)
+
+    def test_last_cancel_during_precheck_releases_capacity_and_never_runs(self):
+        def wait(*args, **kwargs):
+            self.started.set()
+            self.release.wait(5)
+            return True, "", {}
+        self.acl.side_effect = wait
+        a = self.scheduler.submit(self.req)
+        self.assertTrue(self.started.wait(3))
+        b = self.scheduler.submit(self.other)
+        self.assertTrue(a.cancel())
+        self.assertTrue(b.cancel())
+        self.assertFalse(self.scheduler._pending_futures)
+        self.release.set()
+        self.scheduler.stop(True)
+        self.apply.assert_not_called()
+        self.assertTrue(self.scheduler._ready_q.empty())
+
+    def test_cpu_error_reaches_all_consumers(self):
+        def fail(*args, **kwargs):
+            self.started.set()
+            self.release.wait(5)
+            raise ValueError("bad source")
+        self.acl.side_effect = fail
+        a = self.scheduler.submit(self.req)
+        self.assertTrue(self.started.wait(3))
+        b = self.scheduler.submit(self.other)
+        self.release.set()
+        for f in (a, b):
+            with self.assertRaisesRegex(ValueError, "bad source"):
+                f.result(3)
+        self.assertEqual(self.acl.call_count, 1)
+
+    def test_new_parent_does_not_join_an_old_measurement(self):
+        first = self.scheduler.submit(self.req)
+        self.board.current_commit = "b"
+        second = self.scheduler.submit(self.other)
+        self.assertEqual(len(self.scheduler._pending_futures), 2)
+        self.scheduler.stop(True)
+        self.assertTrue(first.cancelled() and second.cancelled())
