@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import pathlib
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from redrsi_serve.device_observer import DeviceTimeline
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
@@ -63,6 +65,7 @@ class SharedOptimizationBoard:
         # full_dict(), agent snapshots and the policy inputs stay unchanged.
         self._observations: Dict[str, Any] = {}
         self._terminal_ids = set()
+        self.device_timeline = DeviceTimeline(tp_size, self._lock)
 
         self.model_name = model_name
         self.gpu_name = gpu_name
@@ -134,6 +137,8 @@ class SharedOptimizationBoard:
         with self._lock:
             d = json.loads(self.board_file.read_text(encoding="utf-8"))
             self._observations = dict(d.get("micro_metrics") or {})
+            self.device_timeline.resume(self._observations.pop("gpu", {}), float(d.get("wall_sec") or 0.0),
+                                        int(d.get("tp_size") or 0))
             self.started_at = time.time() - float(d.get("wall_sec") or 0.0)
             self.status = "running"
             self.stop_reason = ""
@@ -245,6 +250,7 @@ class SharedOptimizationBoard:
             if hotspots is not None:
                 self.hotspots = list(hotspots)
             self.status = "running"
+            self.device_timeline.enter("idle")
             self._persist_unlocked()
 
     def update_hotspots_and_roofline(
@@ -346,6 +352,7 @@ class SharedOptimizationBoard:
         add_busy_s: float = 0.0,
     ) -> None:
         with self._lock:
+            self.device_timeline.enter(stage if locked else "idle", locked=locked)
             same_owner = bool(locked and self.gpu_lock_live.get("locked") and self.gpu_lock_live.get("holder") == holder)
             self.gpu_lock_live["locked"] = locked
             self.gpu_lock_live["holder"] = holder
@@ -556,6 +563,7 @@ class SharedOptimizationBoard:
         """Late agent replies must not make a stopped controller look active."""
         with self._lock:
             self._shutdown_complete=True
+            self.device_timeline.finish()
             for agent in self.agent_live.values():
                 agent.update(state='stopped',detail=self.stop_reason or 'Controller shutdown completed',
                              target='',updated_ts=round(time.time(),2))
@@ -724,6 +732,9 @@ class SharedOptimizationBoard:
             data = json.loads((self.run_dir/'hardware_utilization.json').read_text())
             age = max(0.0, time.time()-float(data['ts']))
             devices = (data.get('latest') or {}).get('devices') or []
+            self._observations["device_samples"] = {
+                key: data.get(key) for key in ("samples", "failed_samples", "valid_device_samples", "observer_sec")
+            }
             return {'available': age <= 20 and bool(devices), 'sample_age_sec': round(age, 2),
                     'mean_sampled_gpu_busy_pct': data.get('mean_sm_util_pct'),
                     'idle_device_sample_fraction': data.get('idle_device_sample_fraction'),
@@ -790,11 +801,114 @@ class SharedOptimizationBoard:
     def _persist_unlocked(self) -> None:
         if not self.run_dir.is_dir():
             return
+        start = time.monotonic()
         tmp = self.board_file.with_suffix(".tmp")
         try:
             payload = self.full_dict()
-            payload["micro_metrics"] = self._observations
+            payload["micro_metrics"] = {**self._observations, "gpu": self.device_timeline.snapshot()}
+            payload["micro_gate"] = gate_report(payload, payload["micro_metrics"],
+                                                final=getattr(self, "_shutdown_complete", False))
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.board_file)
         except OSError:
-            pass
+            self.observe_counts("control", board_write_errors=1)
+        finally:
+            # Report completed writes on the next normal flush, never recursively.
+            self.observe_counts("control", board_writes=1, board_write_sec=time.monotonic() - start)
+
+
+def _ratio(numerator, denominator, scale=1.0):
+    return scale * numerator / denominator if denominator else None
+
+
+def gate_report(board, metrics, *, final):
+    """Observational PR evidence only. Nothing here can promote or stop a run."""
+    gpu = metrics["gpu"]
+    phases = gpu["card_sec"]
+    sched = metrics.get("scheduler", {})
+    ends = metrics.get("candidate_terminals", {})
+    llm = metrics.get("llm", {})
+    agent = metrics.get("agent_rounds", {})
+    tools = metrics.get("investigation_tools", {})
+    util = board["hardware_utilization"]
+    formal = sum(ends.get(k, 0) for k in ("accepted", "performance_rejected", "full_slo_rejected", "commit_failed"))
+    valid = formal - ends.get("full_slo_rejected", 0)
+    submitted = sched.get("submissions", 0)
+    attempts = llm.get("attempts", 0)
+    responses = llm.get("responses", 0)
+    peak = max((int(k.removeprefix("concurrency_")) for k in llm
+                if k.startswith("concurrency_") and k.removeprefix("concurrency_").isdigit()), default=None)
+    samples = metrics.get("device_samples", {})
+    hardware = util.get("mean_sampled_gpu_busy_pct") if util.get("available") else None
+    if not isinstance(hardware, (float, int)) or not 0 <= hardware <= 100:
+        hardware = None
+    control = metrics.get("control", {})
+    wall = gpu["wall_sec"]
+    checks = {
+        "card_time_conserved": abs(gpu["capacity_card_sec"] - sum(phases.values())) < 1e-5,
+        "llm_balanced": llm.get("logical_calls", 0) == llm.get("failed", 0) + llm.get("succeeded", 0),
+        "attempt_balance": attempts == llm.get("logical_calls", 0) + llm.get("retries", 0),
+        "classified": not ends.get("unclassified"),
+        "writes_ok": not control.get("board_write_errors"),
+        "terminal_balance": submitted == sum(ends.values()) if final and submitted else None,
+        "round_balance": agent.get("started") == agent.get("ended") if final and agent else None,
+    }
+    return {
+        "checks": checks,
+        "baseline_tok_s": board["baseline_tok_s"] or None, "best_tok_s": board["current_best_tok_s"] or None,
+        "formal_trials": formal, "valid_trials": valid,
+        "valid_trials_per_hour": _ratio(valid, wall, 3600),
+        "accepted_per_hour": _ratio(ends.get("accepted", 0), wall, 3600),
+        "valid_per_submission_pct": _ratio(valid, submitted, 100),
+        "mean_queue_sec": _ratio(sched.get("queue_wait_sec", 0), sched.get("dispatched")),
+        "mean_precheck_sec": _ratio(sched.get("cpu_precheck_sec", 0), sched.get("dispatched")),
+        "cpu_compile_sec": sched.get("cpu_compile_sec", 0),
+        "source_failure_pct": _ratio(tools.get("source_failures", 0), tools.get("source_calls"), 100),
+        "novel_tool_pct": _ratio(tools.get("novel", 0), tools.get("calls"), 100),
+        "round_submission_pct": _ratio(agent.get("submitted", 0), agent.get("started"), 100),
+        "llm_calls_per_valid_trial": _ratio(llm.get("logical_calls", 0), valid),
+        "mean_llm_sec": _ratio(llm.get("wall_sec", 0), llm.get("logical_calls")),
+        "mean_semaphore_wait_sec": _ratio(llm.get("semaphore_wait_sec", 0), attempts),
+        "mean_wire_sec": _ratio(llm.get("wire_sec", 0), attempts),
+        "llm_failure_pct": _ratio(llm.get("failed", 0), llm.get("logical_calls"), 100),
+        "llm_peak_concurrency": peak,
+        "llm_attempts_per_call": _ratio(attempts, llm.get("logical_calls")),
+        "input_tokens_per_valid_trial": _ratio(llm["input_tokens"], valid)
+            if responses and llm.get("input_reported") == responses else None,
+        "output_tokens_per_valid_trial": _ratio(llm["output_tokens"], valid)
+            if responses and llm.get("output_reported") == responses else None,
+        "cache_hit_pct": _ratio(llm.get("cached_input_tokens", 0), llm.get("cache_eligible_tokens"), 100),
+        "cache_coverage_pct": _ratio(llm.get("cache_reported", 0), responses, 100),
+        "reported_usd_per_valid_trial": _ratio(llm["cost_usd"], valid)
+            if attempts and llm.get("cost_reported") == attempts else None,
+        "lock_busy_pct": board["gpu_lock"]["gpu_busy_ratio_pct"],
+        "pool_allocation_pct": gpu["pool_allocation_pct"],
+        "hardware_busy_pct": hardware,
+        "sampler_sec": samples.get("observer_sec"),
+        "measurement_pct": _ratio(phases["measurement"], gpu["capacity_card_sec"], 100),
+        "switch_sec_per_dispatch": _ratio(
+            sum(gpu["phase_sec"].get(k, 0) for k in ("hot_apply", "cold_restart")), sched.get("dispatched")),
+        "restore_card_sec_per_dispatch": _ratio(phases["restore"], sched.get("dispatched")),
+        "capacity_card_sec_per_valid_trial": _ratio(gpu["capacity_card_sec"], valid),
+        "board_write_pct": _ratio(control.get("board_write_sec", 0), wall, 100) if control else None,
+    }
+
+
+def compare_reports(reference, trial, limits):
+    """Compare matched micro_gate reports offline using caller-supplied A/A margins.
+
+    Each limit is ('higher' or 'lower', tolerated absolute change in the metric's units).
+    Missing evidence never passes. This has no connection to candidate acceptance.
+    """
+    failed, missing = [], []
+    for label, report in (("reference", reference), ("trial", trial)):
+        failed.extend(f"{label}.{key}" for key, ok in report.get("checks", {}).items() if ok is False)
+    for key, (direction, margin) in limits.items():
+        if direction not in ("higher", "lower") or margin < 0 or not math.isfinite(margin):
+            raise ValueError(f"Invalid comparison limit for {key}")
+        a, b = reference.get(key), trial.get(key)
+        if any(not isinstance(v, (float, int)) or not math.isfinite(v) for v in (a, b)):
+            missing.append(key)
+        elif (a - b if direction == "higher" else b - a) > margin:
+            failed.append(key)
+    return {"passed": bool(limits) and not failed and not missing, "failed": failed, "missing": missing}

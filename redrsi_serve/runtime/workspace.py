@@ -36,6 +36,7 @@ from redrsi_serve.board import (
     introspect_model_and_engine,
 )
 from redrsi_serve.base_optimizations import apply_base_engine_optimizations
+from redrsi_serve.device_observer import runtime_span
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -611,9 +612,11 @@ class EngineWorkspaceMixin:
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 1/5] Preparing isolated engine workspace & CLI schema...", flush=True)
         cli_schema = self.prepare_workspace()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Starting weight-resident serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
-        self.start_or_restart_server()
+        with runtime_span(self, "initial_load"):
+            self.start_or_restart_server()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 3/5] Locking frozen golden numerical fidelity reference pack...", flush=True)
-        self._lock_verified_golden_reference()
+        with runtime_span(self, "reference"):
+            self._lock_verified_golden_reference()
         self.refresh_accepted_runtime_launch()
 
         base_ms=base_tok_s=e2e_p50_ms=None
@@ -623,7 +626,9 @@ class EngineWorkspaceMixin:
             # not only the short diagnostic shapes, before measuring it.
             baseline_measurements={}
             def sample(label,call):
-                result=call();baseline_measurements[label]=result
+                with runtime_span(self, label):
+                    result = call()
+                baseline_measurements[label] = result
                 (self.run_dir/'baseline_measurements.json').write_text(json.dumps(baseline_measurements,indent=2))
                 return require_complete_measurement(result,label)
             sample('untimed_warmup',lambda:self._run_speed_subset(self.golden_probe_inputs[:8],concurrency=8,max_tokens_override=32))
@@ -643,9 +648,11 @@ class EngineWorkspaceMixin:
 
         if collect_profile:
             print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 5/5] Capturing hardware kernel hotspots & stage waterfall...", flush=True)
-        prof_data = (self.collect_fast_profile_detailed(full_batch_ms=base_ms) if collect_profile else
-                     {'hotspots':[],'live_python_hotpaths':[],
-                      'scope':'Independent validation: no profiler injected before measured/quality windows'})
+            with runtime_span(self, "refresh_profile"):
+                prof_data = self.collect_fast_profile_detailed(full_batch_ms=base_ms)
+        else:
+            prof_data = {'hotspots':[],'live_python_hotpaths':[],
+                         'scope':'Independent validation: no profiler injected before measured/quality windows'}
         self.profiler_report = prof_data
         hotspots = prof_data["hotspots"]
         eff_tp = getattr(self, "total_accelerators", self.gpu_count * (2 if getattr(self, "decode_host", "") else 1))
@@ -736,14 +743,18 @@ class EngineWorkspaceMixin:
             language_only=bool(self.launch_cfg.get("language_only", True)),
         )
         self._build_deterministic_inputs()
-        self.start_or_restart_server()
-        self._lock_verified_golden_reference()
+        with runtime_span(self, "resume_service"):
+            self.start_or_restart_server()
+        with runtime_span(self, "reference"):
+            self._lock_verified_golden_reference()
         if saved_probe_ms > 0:
             self.best_probe_ms = saved_probe_ms
         else:
-            self.best_probe_ms = self._run_probe_once()["latency_ms"]
+            with runtime_span(self, "fast_probe"):
+                self.best_probe_ms = self._run_probe_once()["latency_ms"]
         self.refresh_accepted_runtime_launch()
-        self.profiler_report = self.collect_fast_profile_detailed()
+        with runtime_span(self, "refresh_profile"):
+            self.profiler_report = self.collect_fast_profile_detailed()
         return cli_schema
 
     def _launch_module_args(self) -> List[str]:

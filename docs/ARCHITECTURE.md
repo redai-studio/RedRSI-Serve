@@ -62,8 +62,16 @@ The scheduler owns submissions and diagnostic probes. The runtime labels the act
 | `scheduler` | Candidate submissions, dispatches, dispatched queue and CPU precheck seconds. CPU compilation time can overlap other work. |
 | `candidate_terminals` | One terminal per request ID. Submission, precheck, compilation, unit test, application, runtime, commit and interruption failures remain separate. |
 | Verification | Accuracy, FastProbe, inactive code and matched-wave exits precede the full batch. A full-batch SLO rejection differs from insufficient performance. Only a successful commit counts as accepted. |
+| `agent_rounds`, `investigation_tools` | Count round outcomes, repairs, claims and submissions separately. Tool novelty uses the investigator's existing per-round call and result digest. |
+| `llm`, `llm_stage:*`, `llm_agent:*` | One logical call can have several wire attempts. Count usage for every reported response, including retries. Stage and agent breakdowns are subsets of the total. Cache hit rate divides cached tokens by input tokens on responses with valid cache accounting. Coverage reports the share of responses with this evidence. USD per valid trial requires explicit costs on all attempts. |
+| `gpu` | One monotonic timeline partitions target capacity into exclusive card-seconds. Nested cleanup pauses the outer phase. Warmup includes embedded JIT. CPU precompilation uses no devices and is reported in CPU seconds. Only separately timed device compilation belongs to `compile`. Failed or interrupted formal windows have their own bucket. |
+| `control`, `device_samples` | Board serialization and write time through the previous flush, plus external sampler counts and collection time when available. These can overlap the device timeline. |
 
 `attempts.jsonl` records `measurement_terminal` beside each legacy attempt. A cancelled request may have no attempt. Resume carries the counters independently of the recent-rejection window. Older runs without counters have no retrospective coverage. The legacy accepted and rejected ledgers retain their original semantics.
+
+`shared_board.json.micro_gate` summarizes evidence for offline comparisons. Valid trials include complete SLO-compliant performance measurements even when publication fails. The hourly rates use observed controller time including startup and exclude downtime between processes. The existing `gpu_lock.gpu_busy_ratio_pct` measures mutex occupancy. Hardware busy time requires fresh device samples. Pool allocation stays null without a pool lease record.
+
+Use `redrsi_serve.board.compare_reports(reference, trial, limits)` with matched `micro_gate` reports and an explicit mapping from metric to `("higher" | "lower", absolute_AA_margin)`. A failed invariant or a missing requested value prevents a pass. This comparison has no effect on the full-batch objective, the 0.35% default threshold or agent decisions.
 
 ## Design Principles
 

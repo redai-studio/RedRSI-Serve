@@ -120,6 +120,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     )
     board.topology_summary = engine.topology_summary
     llm.metrics_board = board  # Also count bootstrap, doctor and direct calls without an agent.
+    engine.device_timeline = board.device_timeline
     board.engine_internal_only = bool(getattr(args, "engine_internal_only", False))
     restored = board.restore_from_existing() if resuming else False
     if getattr(args, "engine_internal_only", False):

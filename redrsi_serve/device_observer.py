@@ -4,6 +4,9 @@ Run beside an experiment; raw JSONL samples preserve missing observations as mis
 Idle fraction is device-samples with compute utilization <=5%, not wall-clock kernel occupancy.
 """
 import argparse
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+from functools import wraps
 import csv
 import json
 import os
@@ -12,6 +15,123 @@ import re
 import shutil
 import subprocess
 import time
+
+
+_BUCKETS = {
+    "idle": "idle", "bootstrap": "setup", "initial_load": "setup",
+    "accuracy": "accuracy", "reference": "accuracy",
+    "probe_1": "screen", "probe_2": "screen", "wave_1": "screen", "wave_2": "screen",
+    "operator_probe": "screen", "fast_probe": "screen", "matched_wave_screen": "screen",
+    "full_1": "calibration", "full_2": "calibration",
+    "untimed_warmup": "warmup", "full_untimed_warmup": "warmup",
+    "wave_untimed_warmup": "warmup", "full_workload_warmup": "warmup",
+    "refresh_profile": "profile", "compile": "compile",
+    "formal_window": "pending_measurement", "hot_apply": "switch", "cold_restart": "switch",
+    "recover_accepted_service": "restore", "rollback": "restore",
+    "resume_service": "restore", "cleanup": "cleanup",
+}
+
+
+class DeviceTimeline:
+    """Partition dedicated capacity on one monotonic clock, including nested teardown."""
+
+    def __init__(self, cards, lock):
+        self.cards = cards
+        self.lock = lock
+        self._origin = self._since = time.monotonic()
+        self._previous_wall = self._previous_capacity = self._lock_card_sec = 0.0
+        self._seconds = Counter()
+        self._entries = Counter()
+        buckets = set(_BUCKETS.values()) | {"control", "measurement", "failed_measurement"}
+        self._buckets = Counter(dict.fromkeys(sorted(buckets), 0.0))
+        self._phase = "bootstrap"
+        self._locked = self._finished = False
+
+    def resume(self, saved, wall, previous_cards):
+        # No wall time between processes is allocated. Do not infer the phase
+        # or lock ownership of a pre-instrumentation run.
+        self._origin = self._since = time.monotonic()
+        self._previous_wall = saved.get("wall_sec", wall)
+        self._previous_capacity = saved.get("capacity_card_sec", wall * previous_cards)
+        self._lock_card_sec = saved.get("lock_card_sec", 0.0)
+        self._buckets.update(saved.get("card_sec", {"unknown": self._previous_capacity}))
+        self._settle(False)
+        self._seconds.update(saved.get("phase_sec", {}))
+        self._entries.update(saved.get("phase_entries", {}))
+        self._phase = "idle"
+
+    def _advance(self):
+        if self._finished:
+            return
+        now = time.monotonic()
+        delta = now - self._since
+        self._since = now
+        self._seconds[self._phase] += delta
+        self._buckets[_BUCKETS.get(self._phase, "control")] += delta * self.cards
+        if self._locked:
+            self._lock_card_sec += delta * self.cards
+
+    def enter(self, phase, *, locked=None, count=True):
+        with self.lock:
+            if self._finished:
+                return
+            self._advance()
+            if locked is not None:
+                self._locked = locked
+            if count and phase != self._phase:
+                self._entries[phase] += 1
+            self._phase = phase
+
+    @contextmanager
+    def span(self, phase):
+        with self.lock:
+            previous = self._phase
+            self.enter(phase)
+        try:
+            yield
+        finally:
+            self.enter(previous, count=False)
+
+    def finish(self):
+        self._advance()
+        self._settle(False)
+        self._finished = True
+
+    def _settle(self, valid):
+        bucket = "measurement" if valid else "failed_measurement"
+        self._buckets[bucket] += self._buckets["pending_measurement"]
+        self._buckets["pending_measurement"] = 0.0
+
+    def finish_candidate(self, valid):
+        with self.lock:
+            self.enter("decision")
+            self._settle(valid)
+
+    def snapshot(self):
+        self._advance()
+        elapsed = self._since - self._origin
+        return {
+            "wall_sec": self._previous_wall + elapsed,
+            "capacity_card_sec": self._previous_capacity + elapsed * self.cards,
+            "card_sec": dict(self._buckets),
+            "lock_card_sec": self._lock_card_sec,
+            "phase_entries": dict(self._entries),
+            "phase_sec": dict(self._seconds),
+            "pool_allocation_pct": None,  # no pool leases in the original Red path
+        }
+
+
+def runtime_span(engine, phase):
+    timeline = getattr(engine, "device_timeline", None)
+    return timeline.span(phase) if timeline is not None else nullcontext()
+
+
+def timed_cleanup(stop):
+    @wraps(stop)
+    def wrapped(engine, *args, **kwargs):
+        with runtime_span(engine, "cleanup"):
+            return stop(engine, *args, **kwargs)
+    return wrapped
 
 
 def sample_kunlun():
@@ -88,6 +208,7 @@ def main():
     end = time.monotonic() + args.duration_sec
     valid = idle = 0
     samples = failed_samples = 0
+    observer_sec = 0.0
     util_sum = 0.0
     owner_birth = None
     if args.owner_pid:
@@ -135,9 +256,11 @@ def main():
             record['error'] = str(exc)
             failed_samples += 1
         record['observer_sec'] = round(time.monotonic() - start, 4)
+        observer_sec += record['observer_sec']
         with (root / 'hardware_samples.jsonl').open('a') as f:
             f.write(json.dumps(record) + '\n')
         summary = dict(ts=record['ts'], source=record['source'], valid_device_samples=valid,
+                       observer_sec=round(observer_sec, 4),
                        samples=samples, failed_samples=failed_samples,
                        mean_sm_util_pct=util_sum/valid if valid else None,
                        idle_device_sample_fraction=idle/valid if valid else None, idle_threshold_pct=5,

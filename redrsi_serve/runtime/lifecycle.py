@@ -35,6 +35,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.device_observer import timed_cleanup
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -1004,6 +1005,7 @@ class EngineLifecycleMixin:
         self.stop_server()
         raise RuntimeError("sglang_router startup timed out")
 
+    @timed_cleanup
     def stop_server(self, *, keep_weight_cache: bool = False) -> None:
         if not keep_weight_cache:
             self._stop_weight_cache_daemon()

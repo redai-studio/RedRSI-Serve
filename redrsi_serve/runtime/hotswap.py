@@ -35,6 +35,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.device_observer import runtime_span
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -280,10 +281,17 @@ class EngineHotSwapMixin:
         self._phase_name = ""
         self._phase_times = {}
         self._eval_phase("prepare")
+        result = None
         try:
             result = self._apply_verify_and_commit_or_revert(req, candidate_sources, current_best_ms, min_gain_pct)
         finally:
             self._eval_phase("")
+            timeline = getattr(self, "device_timeline", None)
+            if timeline is not None:
+                # A failed commit can still follow a complete matched measurement.
+                terminal = (result or {}).get("measurement_terminal")
+                timeline.finish_candidate((result or {}).get("accepted") or
+                                          terminal in ("performance_rejected", "commit_failed"))
         telemetry = result.setdefault("eval_telemetry", {})
         telemetry["declared_eval_tier"] = getattr(req, "declared_eval_tier", "") or ""
         telemetry["resolved_eval_tier"] = getattr(req, "resolved_eval_tier", "") or ""
@@ -716,7 +724,8 @@ class EngineHotSwapMixin:
                 )
 
             self._eval_phase("full_benchmark")
-            s1 = self._run_speed_once()
+            with runtime_span(self, "formal_window"):
+                s1 = self._run_speed_once()
             tel = _gather_eval_telemetry(s1)
             if wave_res is not None:
                 tel["wave_ms"] = wave_res["latency_ms"]
