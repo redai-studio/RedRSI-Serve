@@ -12,7 +12,7 @@ redrsi_serve/
 ├── nested_workflow.py              # `ParallelNestedWorkflowRunner` (6-step per-agent inner workflow)
 │
 ├── governance/                     # Layer 1 — Zero-Trust Contracts, Write Sandbox & Roofline (§4.1)
-│   ├── contracts.py                # Typed data contracts (`FileEdit`, `PatchRequest`, `AttemptRecord`, `ActiveClaim`)
+│   ├── contracts.py                # Mutable Red records and immutable snapshots, candidates, execution identities, receipts and verdicts
 │   ├── sandbox.py                  # Engine-only write ACLs, AST symbol fences, model/engine graph introspector
 │   └── roofline.py                 # Analytical heterogeneous accelerator Speed-of-Light (Roofline) model
 │
@@ -51,6 +51,12 @@ redrsi_serve/
     ├── gui.py / web_dashboard.py   # Bilingual Terminal Kanban TUI & Web Observatory server
     └── demo.py                     # 0-GPU showcase generator
 ```
+
+## Identity and evidence
+
+A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The existing scheduler continues to deduplicate with `PatchRequest.normalized_fingerprint()`.
+
+An `ExecutionIdentity` names the exact deployment, workload, reference and device binding. It excludes queue position, proposer and promotion threshold. A `MeasurementReceipt` carries measured values. A `GateVerdict` describes eligibility for publication. Converting an existing `AttemptRecord` preserves its historical publication fields separately, including absent measurements. A new receipt alone cannot reconstruct a publication record.
 
 ## Measurement evidence
 

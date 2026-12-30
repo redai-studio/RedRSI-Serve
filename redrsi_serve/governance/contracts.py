@@ -6,8 +6,9 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict, dataclass, field
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -125,4 +126,109 @@ class AttemptRecord:
     git_commit: str = ""
     eval_telemetry: Dict[str, Any] = field(default_factory=dict)
     finished_ts: float = field(default_factory=time.time)
+
+
+class _FrozenList(tuple):
+    """Retain list vs tuple on the way back to the mutable Red contracts."""
+    __slots__ = ()
+
+
+def freeze(value: Any) -> Any:
+    """Detach nested data, including dictionaries inside lists, from its owner."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, _FrozenList)):
+        return _FrozenList(freeze(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(freeze(v) for v in value)
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return value
+    raise TypeError(f"Expected contract data, got {type(value).__name__}")
+
+
+def thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: thaw(v) for k, v in value.items()}
+    if isinstance(value, _FrozenList):
+        return [thaw(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(thaw(v) for v in value)
+    return value
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Published parent and the measurements visible to its consumers."""
+    revision: str
+    deployment_id: str
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "metrics", freeze(self.metrics))
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """An immutable proposal. Its optional parent is not part of legacy dedup."""
+    request: Mapping[str, Any] = field(repr=False)
+    parent: Optional[Snapshot] = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "request", freeze(self.request))
+
+    @classmethod
+    def from_request(cls, request: PatchRequest, parent: Optional[Snapshot] = None) -> Candidate:
+        return cls(asdict(request), parent)
+
+    def to_request(self) -> PatchRequest:
+        data = thaw(self.request)
+        if data.get("edits") is not None:
+            data["edits"] = [FileEdit(**edit) for edit in data["edits"]]
+        if data.get("cuda_extension") is not None:
+            data["cuda_extension"] = CudaExtensionSpec(**data["cuda_extension"])
+        return PatchRequest(**data)
+
+
+@dataclass(frozen=True)
+class ExecutionIdentity:
+    """Exact materialized inputs. Neither scheduling state nor the promotion policy."""
+    deployment_id: str
+    workload_id: str
+    reference_id: str
+    binding_id: str
+
+
+@dataclass(frozen=True)
+class MeasurementReceipt:
+    """Evidence independent of the policy deciding whether to publish it."""
+    metrics: Mapping[str, Any]
+    identity: Optional[ExecutionIdentity] = None
+    _legacy: Optional[Mapping[str, Any]] = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "metrics", freeze(self.metrics))
+        object.__setattr__(self, "_legacy", freeze(self._legacy))
+
+    @classmethod
+    def from_attempt(cls, record: AttemptRecord, identity: Optional[ExecutionIdentity] = None) -> MeasurementReceipt:
+        # Keep historical publication and attribution outside the measured payload.
+        fields = asdict(record)
+        metrics = {"latency_ms": fields.pop("after_ms"), "output_tok_s": fields.pop("after_tok_s"),
+                   "eval_telemetry": fields.pop("eval_telemetry")}
+        return cls(metrics, identity, fields)
+
+    def to_attempt(self) -> AttemptRecord:
+        if self._legacy is None:
+            raise ValueError("A measurement alone has no publication record")
+        return AttemptRecord(**thaw(self._legacy), after_ms=self.metrics["latency_ms"],
+                             after_tok_s=self.metrics["output_tok_s"],
+                             eval_telemetry=thaw(self.metrics["eval_telemetry"]))
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Passing verification authorizes publication but never performs it."""
+    passed: bool
+    reason: str = ""
+    terminal: str = ""
 

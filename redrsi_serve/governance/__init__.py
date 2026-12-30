@@ -3,9 +3,14 @@
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
+    Candidate,
     CudaExtensionSpec,
+    ExecutionIdentity,
     FileEdit,
+    GateVerdict,
+    MeasurementReceipt,
     PatchRequest,
+    Snapshot,
 )
 from redrsi_serve.governance.roofline import (
     HARDWARE_SPECS,
@@ -29,9 +34,14 @@ from redrsi_serve.governance.sandbox import (
 __all__ = [
     "ActiveClaim",
     "AttemptRecord",
+    "Candidate",
     "CudaExtensionSpec",
+    "ExecutionIdentity",
     "FileEdit",
+    "GateVerdict",
+    "MeasurementReceipt",
     "PatchRequest",
+    "Snapshot",
     "FROZEN_CORE_PATTERNS",
     "HOT_RESIDENT_KEY_NAMES",
     "IMMUTABLE_LAUNCH_KEYS",
