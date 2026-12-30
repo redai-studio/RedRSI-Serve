@@ -1,6 +1,8 @@
 """Candidate publication, durable attempt history and recovery."""
 
 import concurrent.futures
+import contextlib
+import io
 import json
 import subprocess
 import tempfile
@@ -11,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from redrsi_serve import run
 from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.direct_goal import DirectGoalRunner
 from redrsi_serve.engine import ResidentSGLangEngine
@@ -19,6 +22,8 @@ from redrsi_serve.nested_workflow import (
     ParallelNestedWorkflowRunner, ThreadSafeTaskNotes, inspect_source_spans,
 )
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+from redrsi_serve.reference_pack import save_pack
+from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 
 from tests._support import init_git
 from tests.architecture import _helpers
@@ -563,3 +568,245 @@ class FullLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sequence"):
             self.resume()
         self.assertEqual(before, self.board.board_file.read_bytes())
+
+
+class ResumeConsistencyTests(unittest.TestCase):
+    """Resume the real board, controller, workspace and frozen pack without workers."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.pack = root / "reference_pack.json"
+        self.file = root / "search_protocol.json"
+        self.engine = e = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
+        e.run_dir, e.model_path, e.engine_dir = root, root / "model", root / "engine"
+        e.model_path.mkdir()
+        (e.engine_dir / ".git").mkdir(parents=True)
+        e.engine_kind = e._explicit_engine_kind = "sglang"
+        e.minimal_baseline = e.weight_resident_only = False
+        e.gpu_name, e.total_accelerators, e.topology_summary = "cpu", 1, "1x cpu"
+        e.accelerator_profile, e.slo_contract = {}, {"workload_mode": "online"}
+        e.accepted_runtime_launch, e.accepted_runtime_capabilities, e.baseline_startup_sec = {}, {}, 0
+        e.speed_requests = e.speed_concurrency = e.speed_input_len = e.speed_output_len = 1
+        e.golden_acc_inputs, e.golden_acc_tokens, e.golden_acc_bytes = [([1], 1)], [[2]], b"ok"
+        e.golden_first_lps, e.golden_tf_lps = [-.1], []
+        e.golden_speed_inputs, e.golden_probe_inputs = [[1]], [[2]]
+        e.tol_mean_p_diff, e.tol_p95_p_diff, e.tol_w_kl = .025, .095, .025
+        e.current_git_head = Mock(return_value="base")
+        self.protocol = {
+            "search_started_ts": 100, "search_budget_minutes": 1,
+            "reference_pack_sha256": save_pack(e, self.pack),
+            "agent_mode": "parallel", "engine_internal_only": False,
+            "workload": e.slo_contract, "baseline_commit": "base", "extra": "retain",
+        }
+        self.file.write_text(json.dumps(self.protocol))
+        e.current_git_head.return_value = "winner"
+        e.reference_pack_sha256, e.best_wave_ms = "", 0
+        e._build_default_launch_cfg = Mock(return_value={"restored_deleted_key": 1})
+        e._run_golden_accuracy = Mock(return_value=(True, "ok", [], b""))
+        e._tokenize_golden_texts_via_server = Mock(side_effect=AssertionError("recalibrating candidate"))
+        e._run_probe_once = Mock(return_value={"latency_ms": 12})
+        for name in ("_install_hot_hook_shim", "extract_cli_schema", "_start_async_checkpoint_page_cache_prewarm",
+                     "_build_deterministic_inputs", "start_or_restart_server", "refresh_accepted_runtime_launch",
+                     "collect_fast_profile_detailed", "request_stop", "stop_server"):
+            setattr(e, name, Mock(return_value={}))
+        board = SharedOptimizationBoard(root, "model", "cpu", 1)
+        board.set_baseline("base", 100, 10, {"size": 1}, {}, probe_ms=20)
+        board.record_attempt(PatchRequest("id", "a", "kernel", "layer", "test"), accepted=True,
+                             apply_mode="hot", git_commit="winner", after_ms=90, after_tok_s=11,
+                             updated_launch={"size": 2}, eval_telemetry={"best_wave_ms": 42, "wave_ms": 39})
+        (e.engine_dir / "orsi_accepted_launch.json").write_text('{"size":2}')
+        self.clock = Mock()
+        self.clock.time.return_value, self.clock.monotonic.return_value = 150, 50
+        self.clock.sleep.side_effect = AssertionError("budget not enforced")
+        self.scheduler, self.team = Mock(), Mock()
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(patch.multiple(run, time=self.clock, signal=Mock(),
+            _update_latest_symlink=Mock(), enable_child_subreaper=Mock(), reap_zombie_children=Mock(),
+            load_dotenv_if_present=Mock(), OpenAICompatibleLLMClient=Mock(), RoleSkillsAndKnowledgeBase=Mock(),
+            ResidentSGLangEngine=Mock(return_value=e), CentralGPUScheduler=self.scheduler,
+            AgentTeamManager=self.team, initialize_with_recovery=Mock(side_effect=AssertionError("new baseline"))))
+        stack.enter_context(patch.object(run, "open", lambda *_: (root / "lock").open("a+"), create=True))
+        stack.enter_context(patch("redrsi_serve.deliverable.export_out_of_the_box_deliverable"))
+        self.patch_source = Mock(return_value={})
+        self.git = Mock(return_value=Mock(returncode=0, stdout=""))
+        stack.enter_context(patch.multiple("redrsi_serve.runtime.workspace", subprocess=Mock(run=self.git),
+            patch_sglang_source_for_hot_reload=self.patch_source, apply_base_engine_optimizations=self.patch_source,
+            introspect_model_and_engine=Mock(return_value={})))
+
+    def resume(self, *flags, explicit_pack=True, stop=True):
+        argv = ["start", "--model", str(self.engine.model_path), "--resume-dir", str(self.root), *flags]
+        if explicit_pack:
+            argv.extend(["--reference-pack", str(self.pack)])
+        args = run._build_parser().parse_args(argv)
+        self.engine.reference_pack = args.reference_pack
+        if stop:
+            self.team.return_value.start_initial_team.side_effect = lambda: self.team.call_args.kwargs["board"].request_manual_stop()
+        return run._run_controller_foreground(args, self.root)
+
+    def test_implicit_pack_is_verified_without_recording(self):
+        original = self.pack.read_bytes()
+        self.resume(explicit_pack=False)
+        self.engine._run_golden_accuracy.assert_called_once_with(record_reference=False, allow_bf16_ulp=True)
+        self.assertEqual(self.pack.read_bytes(), original)
+        self.assertEqual(self.engine.reference_pack_sha256, self.protocol["reference_pack_sha256"])
+
+    def test_different_self_consistent_pack_rejected_before_start(self):
+        self.engine.tol_w_kl = 1
+        self.pack = self.root / "other.json"
+        save_pack(self.engine, self.pack)
+        with self.assertRaisesRegex(ValueError, "reference|Reference"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_missing_pack_cannot_trigger_calibration(self):
+        self.pack.unlink()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            self.resume(explicit_pack=False)
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_head_drift_rejected_before_setup(self):
+        self.engine.current_git_head.return_value = "unrelated"
+        with self.assertRaisesRegex(ValueError, "HEAD|commit"):
+            self.resume()
+        self.patch_source.assert_not_called()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_uncommitted_candidate_cannot_run_as_winner(self):
+        self.git.return_value.returncode = 1
+        with self.assertRaisesRegex(ValueError, "uncommitted|dirty"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_resume_replays_exact_launch_and_screen_without_preparation_patches(self):
+        self.resume()
+        self.patch_source.assert_not_called()
+        self.assertEqual(self.engine.launch_cfg, {"size": 2})
+        self.assertEqual((self.engine.best_probe_ms, self.engine.best_wave_ms), (20, 39))
+
+    def test_protocol_identity_mismatch_fails_closed(self):
+        for key, bad in (("baseline_commit", "different"), ("agent_mode", "direct"), ("workload", {})):
+            with self.subTest(key=key):
+                self.file.write_text(json.dumps({**self.protocol, key: bad}))
+                with self.assertRaisesRegex(ValueError, key):
+                    self.resume()
+                self.engine.start_or_restart_server.assert_not_called()
+
+    def test_missing_search_protocol_cannot_restart_budget(self):
+        self.file.unlink()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            self.resume()
+        self.assertFalse(self.file.exists())
+
+    def test_changed_topology_cannot_replace_the_saved_target(self):
+        self.engine.total_accelerators = 2
+        self.engine.topology_summary = "2x cpu"
+        with self.assertRaisesRegex(ValueError, "topology"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+        self.assertEqual(json.loads((self.root / "shared_board.json").read_text())["tp_size"], 1)
+
+    def test_cannot_silently_change_the_recorded_gate_on_resume(self):
+        self.file.write_text(json.dumps({**self.protocol, "min_gain_pct": 0.35}))
+        with self.assertRaisesRegex(ValueError, "min_gain_pct"):
+            self.resume("--min-gain-pct", "0")
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_stored_workflow_survives_first_team_start(self):
+        previous = WorkflowAndFleetEvolver(self.root)
+        previous.record_preflight_block("a", "kernel", "SyntaxError")
+        self.resume()
+        resumed = self.team.call_args.kwargs["evolver"]
+        self.assertEqual(resumed.summary_dict(), previous.summary_dict())
+        self.assertEqual(resumed.agent_stats, previous.agent_stats)
+
+    def test_exhausted_budget_never_starts_another_search(self):
+        self.clock.time.return_value = 161
+        self.resume()
+        self.scheduler.return_value.start.assert_not_called()
+        self.assertEqual(json.loads(self.file.read_text()), self.protocol)
+
+    def test_deadline_counts_downtime_and_preserves_protocol(self):
+        def advance():
+            self.clock.monotonic.return_value = 61
+        self.team.return_value.start_initial_team.side_effect = advance
+        self.resume(stop=False)
+        self.assertEqual(json.loads(self.file.read_text()), self.protocol)
+
+    def test_explicit_extension_keeps_the_original_start(self):
+        self.clock.time.return_value = 161
+        self.resume("--max-minutes", "2")
+        self.scheduler.return_value.start.assert_called_once()
+        self.assertEqual(json.loads(self.file.read_text()), {**self.protocol, "search_budget_minutes": 2})
+
+    def test_saved_external_path_can_be_reused_without_overwriting_it(self):
+        external = self.root / "common.json"
+        self.pack.rename(external)
+        self.file.write_text(json.dumps({**self.protocol, "reference_pack_path": str(external)}))
+        self.resume(explicit_pack=False)
+        self.assertEqual(self.engine.reference_pack_sha256, self.protocol["reference_pack_sha256"])
+        self.assertFalse(self.pack.exists())
+
+    def test_no_probe_measurement_is_introduced_on_resume(self):
+        path = self.root / "shared_board.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "best_probe_ms": 0}))
+        self.resume()
+        self.engine._run_probe_once.assert_not_called()
+
+    def test_snapshot_cannot_override_published_launch(self):
+        (self.engine.engine_dir / "orsi_accepted_launch.json").write_text('{"size":999}')
+        with self.assertRaisesRegex(ValueError, "launch"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_online_extension_remains_relative_to_original_start(self):
+        def extend():
+            self.clock.monotonic.return_value = 61
+            self.file.write_text(json.dumps({**self.protocol, "search_budget_minutes": 2}))
+        def advance(_):
+            self.clock.monotonic.return_value = 121
+            self.clock.sleep.side_effect = AssertionError("extension reset the start time")
+        self.clock.sleep.side_effect = advance
+        self.team.return_value.start_initial_team.side_effect = extend
+        self.resume(stop=False)
+        self.clock.sleep.assert_called_once()
+
+    def test_missing_board_cannot_fall_back_to_fresh_bootstrap(self):
+        (self.root / "shared_board.json").unlink()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            self.resume(explicit_pack=False)
+        run.initialize_with_recovery.assert_not_called()
+
+    def test_broken_workflow_state_is_not_replaced_with_generation_one(self):
+        (self.root / "workflow_evolution_state.json").write_text('{"generation": 3}')
+        with self.assertRaisesRegex(ValueError, "workflow"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_missing_generation_cannot_reset_persisted_workflow(self):
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        board.restore_from_existing()
+        board.workflow_evolution = {"generation": 3}
+        board.finalize_shutdown()
+        with self.assertRaisesRegex(ValueError, "workflow"):
+            self.resume()
+        self.engine.start_or_restart_server.assert_not_called()
+
+    def test_bootstrap_only_without_any_search_can_start_once(self):
+        self.file.unlink()
+        (self.root / "attempts.jsonl").unlink()
+        (self.engine.engine_dir / "orsi_accepted_launch.json").unlink()
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        board.set_baseline("base", 100, 10, {"size": 1}, {}, probe_ms=20)
+        self.engine.current_git_head.return_value = "base"
+        (self.root / "baseline_initialization.json").write_text(json.dumps({
+            "commit": "base", "slo_contract": self.engine.slo_contract, "golden_sha256": "2689367b205c16ce",
+        }))
+        (self.root / "baseline_measurements.json").write_text(json.dumps({
+            "wave_1": {"latency_ms": 40}, "wave_2": {"latency_ms": 44},
+        }))
+        self.resume("--max-minutes", "3", explicit_pack=False)
+        self.assertEqual(self.engine.best_wave_ms, 42)
+        self.assertEqual(json.loads(self.file.read_text())["search_started_ts"], 150)
+        self.scheduler.return_value.start.assert_called_once()

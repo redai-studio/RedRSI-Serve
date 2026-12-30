@@ -704,67 +704,48 @@ class EngineWorkspaceMixin:
             "launch": dict(self.launch_cfg),
         }
 
-    def resume_workspace_and_start(self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0) -> Dict[str, Dict[str, Any]]:
-        self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
-        if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
-            sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
-            if sr_patch.get("patched_files") and (self.engine_dir / ".git").exists():
-                subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
-                subprocess.run(
-                    ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
-                    cwd=self.engine_dir,
-                    check=False,
-                    capture_output=True,
-                )
-        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
-            base_opt = apply_base_engine_optimizations(
-                self.engine_dir,
-                engine_kind=self.engine_kind,
-                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
-            )
-            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
-                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
-                subprocess.run(
-                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
-                    cwd=self.engine_dir,
-                    check=False,
-                    capture_output=True,
-                )
-        self._install_hot_hook_shim()
-        if self.decode_host or self.peer_hosts:
-            self._prepare_peer_nodes_workspace()
-        cli_schema = self.extract_cli_schema()
-        self._cli_schema_cache = dict(cli_schema)
-        self.launch_cfg = self._build_default_launch_cfg(cli_schema)
-        self._start_async_checkpoint_page_cache_prewarm()
-        if saved_launch:
-            self.launch_cfg.update({k: v for k, v in saved_launch.items() if not str(k).startswith("_")})
+    def resume_workspace_and_start(
+        self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0, *,
+        expected_commit: str, expected_sha256: Optional[str], golden_sha256: str = "",
+    ) -> Dict[str, Dict[str, Any]]:
+        # The accepted revision already includes all preparation patches.
+        if not expected_commit or not (self.engine_dir / ".git").exists() or self.current_git_head() != expected_commit:
+            raise ValueError("Engine HEAD differs from the published commit")
+        if subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=self.engine_dir, capture_output=True).returncode:
+            raise ValueError("Cannot resume with uncommitted engine changes")
+        self.launch_cfg = {k: v for k, v in saved_launch.items() if not str(k).startswith("_")}
         acc_snap = self.engine_dir / "orsi_accepted_launch.json"
         if acc_snap.is_file():
             loaded_acc = json.loads(acc_snap.read_text(encoding="utf-8"))
-            self.launch_cfg.update({k: v for k, v in loaded_acc.items() if not str(k).startswith("_")})
+            if {k: v for k, v in loaded_acc.items() if not str(k).startswith("_")} != self.launch_cfg:
+                raise ValueError("Accepted launch differs from the board")
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         if stage_snap.is_file():
             st_obj = json.loads(stage_snap.read_text(encoding="utf-8"))
             self.prefill_overrides = dict(st_obj.get("prefill") or {})
             self.decode_overrides = dict(st_obj.get("decode") or {})
             self.env_overrides = {str(k): str(v) for k, v in (st_obj.get("env") or {}).items()}
+        self.reference_pack_sha256 = load_pack(self, self.reference_pack, expected_sha256=expected_sha256)
+        if not expected_sha256 and hashlib.sha256(self.golden_acc_bytes).hexdigest()[:16] != golden_sha256:
+            raise ValueError("Reference differs from the original bootstrap")
+        self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
+        self._install_hot_hook_shim()
+        if self.decode_host or self.peer_hosts:
+            self._prepare_peer_nodes_workspace()
+        cli_schema = self.extract_cli_schema()
+        self._cli_schema_cache = dict(cli_schema)
+        self._start_async_checkpoint_page_cache_prewarm()
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
             self.engine_dir,
             vendor=str(self.accelerator_profile.get("vendor") or ""),
             language_only=bool(self.launch_cfg.get("language_only", True)),
         )
-        self._build_deterministic_inputs()
         with runtime_span(self, "resume_service"):
             self.start_or_restart_server()
         with runtime_span(self, "reference"):
-            self._lock_verified_golden_reference()
-        if saved_probe_ms > 0:
-            self.best_probe_ms = saved_probe_ms
-        else:
-            with runtime_span(self, "fast_probe"):
-                self.best_probe_ms = self._run_probe_once()["latency_ms"]
+            self._validate_frozen_reference()
+        self.best_probe_ms = saved_probe_ms
         self.refresh_accepted_runtime_launch()
         with runtime_span(self, "refresh_profile"):
             self.profiler_report = self.collect_fast_profile_detailed()

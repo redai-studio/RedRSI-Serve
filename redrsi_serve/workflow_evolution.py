@@ -64,6 +64,23 @@ class WorkflowAndFleetEvolver:
     # Persistence & Snapshot
     # ------------------------------------------------------------------
 
+    def restore_from_existing(self, summary: Dict[str, Any]) -> None:
+        """Restore the full policy before starting workers. The board summary is truncated."""
+        generation = int(summary.get("generation", 1))
+        if not self.state_file.exists():
+            if generation > 1 or summary.get("retired_roles"):
+                raise ValueError("Missing workflow evolution state")
+            return
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        if (state.get("bounds") != {"min_agents": self.min_agents, "max_agents": self.max_agents}
+                or state.get("generation", 0) < generation):
+            raise ValueError("Inconsistent workflow bounds or generation")
+        for key in ("generation", "dead_symbols", "evolved_guardrails", "synergy_clues",
+                    "agent_stats", "retired_roles", "evolution_events"):
+            if type(state.get(key)) is not type(getattr(self, key)):
+                raise ValueError(f"Invalid workflow state: {key}")
+            setattr(self, key, state[key])
+
     def summary_dict(self) -> Dict[str, Any]:
         with self._lock:
             return {

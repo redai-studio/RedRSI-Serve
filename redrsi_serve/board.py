@@ -136,11 +136,14 @@ class SharedOptimizationBoard:
         if not self.board_file.is_file():
             self._persist_unlocked()
 
-    def restore_from_existing(self) -> bool:
+    def restore_from_existing(self, *, require_same_topology: bool = False) -> bool:
         if not self.board_file.is_file():
             return False
         with self._lock:
             d = json.loads(self.board_file.read_text(encoding="utf-8"))
+            if require_same_topology and (d.get("tp_size") != self.tp_size
+                                          or d.get("topology_summary") != self.topology_summary):
+                raise ValueError("Cannot resume a measured baseline on a different topology")
             self._observations = dict(d.get("micro_metrics") or {})
             self.device_timeline.resume(self._observations.pop("gpu", {}), float(d.get("wall_sec") or 0.0),
                                         int(d.get("tp_size") or 0))
@@ -160,6 +163,7 @@ class SharedOptimizationBoard:
             self.hotspots = list(d.get("hotspots") or [])
             self.profiler_report = dict(d.get("profiler_report") or {})
             self.runtime_context = dict(d.get("runtime_context") or {})
+            self.workflow_evolution = dict(d.get("workflow_evolution") or {})
             self.consecutive_gpu_no_gain = int(d.get("consecutive_gpu_no_gain") or 0)
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
             for ag in (d.get("agents") or []):

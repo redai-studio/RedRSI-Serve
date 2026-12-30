@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import pathlib
 import signal
@@ -48,6 +49,61 @@ def _update_latest_symlink(run_dir: pathlib.Path) -> None:
             pass
 
 
+def _resume_protocol(args, board, engine, evolver):
+    path = board.run_dir / "search_protocol.json"
+    protocol = json.loads(path.read_text()) if path.is_file() else None
+    winner = board.accepted_ledger[-1].git_commit if board.accepted_ledger else board.base_commit
+    if not winner or winner != board.current_commit:
+        raise ValueError("Published commit differs from the accepted ledger")
+    if protocol is None:
+        # --bootstrap-only locks a baseline without ever starting a search clock.
+        if board.accepted_ledger or board.rejected_ledger or (board.run_dir / "attempts.jsonl").exists():
+            raise ValueError("Missing search protocol for an existing search")
+        saved = json.loads((board.run_dir / "baseline_initialization.json").read_text())
+        if (saved.get("commit") != board.base_commit or saved.get("slo_contract") != engine.slo_contract
+                or not saved.get("bootstrap_only", True)):
+            raise ValueError("Inconsistent bootstrap baseline")
+    else:
+        saved = protocol
+        for key, value in (("baseline_commit", board.base_commit), ("agent_mode", args.agent_mode),
+                           ("engine_internal_only", board.engine_internal_only), ("workload", engine.slo_contract)):
+            if saved.get(key) != value:
+                raise ValueError(f"Search protocol differs: {key}")
+        start, budget = saved["search_started_ts"], saved["search_budget_minutes"]
+        if not (0 < start <= time.time() and 0 <= budget < math.inf and 0 <= args.max_minutes < math.inf):
+            raise ValueError("Invalid search budget or start time")
+        if not saved.get("reference_pack_sha256"):
+            raise ValueError("Missing frozen reference pack identity")
+        if saved.get("min_gain_pct", args.min_gain_pct) != args.min_gain_pct:
+            raise ValueError("Search protocol differs: min_gain_pct")
+        if saved.get("workflow_evolution_enabled", evolver is not None) != (evolver is not None):
+            raise ValueError("Search protocol differs: workflow evolution")
+    if saved.get("engine_kind", engine.engine_kind) != engine.engine_kind:
+        raise ValueError("Search protocol differs: engine_kind")
+    engine.reference_pack = (args.reference_pack or saved.get("reference_pack_path")
+                             or str(board.run_dir / "reference_pack.json"))
+    if evolver is not None:
+        evolver.restore_from_existing(board.workflow_evolution)
+        board.workflow_evolution = evolver.summary_dict()
+    elif board.workflow_evolution or (board.run_dir / "workflow_evolution_state.json").exists():
+        raise ValueError("Cannot discard existing workflow evolution state")
+
+    # A shape-changing winner can skip the matched-wave screen. Retain the last
+    # measured minimum, or the original two-sample calibration if no win used it.
+    for attempt in reversed(board.accepted_ledger):
+        tel = attempt.eval_telemetry or {}
+        if tel.get("wave_ms", 0) > 0:
+            engine.best_wave_ms = min(tel["wave_ms"], tel["best_wave_ms"])
+            break
+    else:
+        samples = board.run_dir / "baseline_measurements.json"
+        if samples.is_file():
+            data = json.loads(samples.read_text())
+            if "wave_1" in data:
+                engine.best_wave_ms = round((data["wave_1"]["latency_ms"] + data["wave_2"]["latency_ms"]) / 2, 2)
+    return protocol, saved
+
+
 def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) -> int:
     enable_child_subreaper()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
@@ -59,6 +115,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         raise FileNotFoundError(f"Model path does not exist: {model_path}")
 
     resuming = bool(args.resume_dir)
+    if resuming and not (run_dir / "shared_board.json").is_file():
+        raise FileNotFoundError(f"Missing resume board in {run_dir}")
     # Lifetime ownership is an OS lease, not a stale PID file. All physical
     # accelerators on this pod are currently managed as one evaluation target.
     owner_lock = open("/tmp/redrsi-serve-accelerator.lock", "a+")
@@ -75,6 +133,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     init_overrides: Dict[str, Any] = json.loads(args.launch_json) if args.launch_json else {}
     src_arg = pathlib.Path(args.engine_src) if args.engine_src and args.engine_src != "auto" else pathlib.Path("auto")
+    if resuming:
+        src_arg = run_dir / "engine"
     is_non_rsi_control = args.agent_mode in ("direct", "serial")
     is_bare_direct = args.agent_mode == "direct"
     engine = ResidentSGLangEngine(
@@ -122,9 +182,12 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     llm.metrics_board = board  # Also count bootstrap, doctor and direct calls without an agent.
     engine.device_timeline = board.device_timeline
     board.engine_internal_only = bool(getattr(args, "engine_internal_only", False))
-    restored = board.restore_from_existing() if resuming else False
-    if getattr(args, "engine_internal_only", False):
-        board.engine_internal_only = True
+    if resuming:
+        try:
+            restored = board.restore_from_existing(require_same_topology=True)
+        except BaseException:
+            owner_lock.close()
+            raise
 
     scenario_id = compute_scenario_id(
         engine_kind=engine.engine_kind,
@@ -181,9 +244,24 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     signal.signal(signal.SIGTERM, _graceful_shutdown)
     signal.signal(signal.SIGINT, _graceful_shutdown)
 
+    protocol_path = run_dir / "search_protocol.json"
+    protocol = None
+    resumed_service = False
     try:
-        if restored:
-            cli_schema = engine.resume_workspace_and_start(board.current_launch, saved_probe_ms=board.best_probe_ms)
+        if resuming:
+            if not restored:
+                raise ValueError("Cannot resume without a locked baseline")
+            protocol, saved = _resume_protocol(args, board, engine, evolver)
+            if protocol:
+                budget = max(protocol["search_budget_minutes"], args.max_minutes)
+                if budget > 0 and time.time() >= protocol["search_started_ts"] + budget * 60:
+                    board.request_manual_stop(f"Reached max_minutes={budget}")
+                    return 0
+            cli_schema = engine.resume_workspace_and_start(
+                board.current_launch, saved_probe_ms=board.best_probe_ms, expected_commit=board.current_commit,
+                expected_sha256=saved.get("reference_pack_sha256"), golden_sha256=saved.get("golden_sha256", ""),
+            )
+            resumed_service = True
             board.set_environment_metadata(
                 cli_schema,
                 engine.accelerator_profile,
@@ -200,6 +278,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                     init_info = initialize_with_recovery(engine, llm, board, resume_evidence=args.bootstrap_evidence)
             else:
                 init_info = initialize_with_recovery(engine, llm, board, resume_evidence=args.bootstrap_evidence)
+            init_info.update(reference_pack_sha256=engine.reference_pack_sha256,
+                             bootstrap_only=bool(getattr(args, "bootstrap_only", False)))
+            if args.reference_pack:
+                init_info["reference_pack_path"] = str(pathlib.Path(args.reference_pack).resolve())
             (run_dir / "baseline_initialization.json").write_text(
                 json.dumps(init_info, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -238,14 +320,36 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         if getattr(args, "bootstrap_only", False):
             print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {run_dir / 'reference_pack.json'}", flush=True)
             return 0
-        (run_dir / "search_protocol.json").write_text(json.dumps({
-            "search_started_ts": time.time(), "agent_mode": args.agent_mode,
-            "engine_internal_only": board.engine_internal_only,
-            "reference_pack_sha256": engine.reference_pack_sha256,
-            "workload": engine.slo_contract, "baseline_commit": board.base_commit,
-            "search_budget_minutes": args.max_minutes,
-            "quality_scope": "fixed-input numerical screening, not end-task qualification",
-        }, indent=2))
+        if protocol is None:
+            protocol = {
+                "search_started_ts": time.time(), "agent_mode": args.agent_mode,
+                "engine_internal_only": board.engine_internal_only, "engine_kind": engine.engine_kind,
+                "min_gain_pct": args.min_gain_pct,
+                "workflow_evolution_enabled": evolver is not None,
+                "reference_pack_sha256": engine.reference_pack_sha256,
+                "workload": engine.slo_contract, "baseline_commit": board.base_commit,
+                "search_budget_minutes": args.max_minutes,
+                "quality_scope": "fixed-input numerical screening, not end-task qualification",
+            }
+            if engine.reference_pack and pathlib.Path(engine.reference_pack).resolve() != run_dir / "reference_pack.json":
+                protocol["reference_pack_path"] = str(pathlib.Path(engine.reference_pack).resolve())
+            protocol_path.write_text(json.dumps(protocol, indent=2))
+        else:
+            # An operator may have extended the same budget during service restart.
+            disk_budget = json.loads(protocol_path.read_text())["search_budget_minutes"]
+            if math.isfinite(disk_budget) and disk_budget > protocol["search_budget_minutes"]:
+                protocol["search_budget_minutes"] = disk_budget
+            if args.max_minutes > protocol["search_budget_minutes"]:
+                protocol["search_budget_minutes"] = args.max_minutes
+                tmp = protocol_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(protocol, indent=2))
+                tmp.replace(protocol_path)
+        active_budget_min = float(protocol["search_budget_minutes"])
+        search_t0_mono = time.monotonic() - max(0.0, time.time() - protocol["search_started_ts"])
+        deadline = search_t0_mono + active_budget_min * 60.0 if active_budget_min > 0 else None
+        if deadline is not None and time.monotonic() >= deadline:
+            board.request_manual_stop(f"Reached max_minutes={active_budget_min}")
+            return 0
         scheduler.start()
         if args.agent_mode in ("serial", "direct"):
             team_mgr.MAX_SPECIALISTS = 0
@@ -257,26 +361,22 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         else:
             team_mgr.start_initial_team()
 
-        search_t0_mono = time.monotonic()
-        active_budget_min = float(args.max_minutes or 0.0)
-        deadline = (search_t0_mono + active_budget_min * 60.0) if active_budget_min > 0 else None
         while True:
             stop_now, stop_why = board.should_stop()
             if stop_now:
                 print(f"[RedRSI-Serve] Stopping criterion met: {stop_why}", flush=True)
                 break
-            if deadline and time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 # Allow live online extension of `search_budget_minutes` via `search_protocol.json` without restarting!
                 try:
-                    sp_fp = run_dir / "search_protocol.json"
-                    if sp_fp.is_file():
-                        disk_budget = float(json.loads(sp_fp.read_text(encoding="utf-8")).get("search_budget_minutes") or 0.0)
-                        if disk_budget > active_budget_min:
+                    if protocol_path.is_file():
+                        disk_budget = float(json.loads(protocol_path.read_text())["search_budget_minutes"])
+                        if math.isfinite(disk_budget) and disk_budget > active_budget_min:
                             active_budget_min = disk_budget
                             deadline = search_t0_mono + active_budget_min * 60.0
                 except Exception:
                     pass
-                if deadline and time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     board.request_manual_stop(f"Reached max_minutes={active_budget_min}")
                     break
             time.sleep(2.0)
@@ -294,7 +394,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         if not args.keep_server_alive:
             engine.stop_server()
             reap_zombie_children()
-        if len(board.accepted_ledger) > 0:
+        if board.accepted_ledger and (not resuming or resumed_service):
             try:
                 from redrsi_serve.deliverable import export_out_of_the_box_deliverable
                 export_out_of_the_box_deliverable(engine, board)
@@ -395,6 +495,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     board_init_fp = run_dir / "shared_board.json"
     if not board_init_fp.is_file():
+        if args.resume_dir:
+            raise FileNotFoundError(f"Missing resume board in {run_dir}")
         init_board = _make_initial_board_snapshot(args)
         board_init_fp.write_text(json.dumps(init_board, ensure_ascii=False, indent=2), encoding="utf-8")
     _update_latest_symlink(run_dir)

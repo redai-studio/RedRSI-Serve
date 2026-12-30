@@ -388,16 +388,19 @@ class EngineEvaluationMixin:
         mean_kl = sum(w_kl_terms) / len(w_kl_terms)
         return mean_p, p95_p, mean_kl
 
+    def _validate_frozen_reference(self) -> None:
+        ok, reason, _, _ = self._run_golden_accuracy(record_reference=False, allow_bf16_ulp=True)
+        (self.run_dir / 'reference_validation.json').write_text(json.dumps({
+            'ts': time.time(), 'passed': bool(ok), 'reason': reason,
+            'reference_pack_sha256': self.reference_pack_sha256,
+            'scope': 'frozen numerical screen; not end-task qualification'}, indent=2))
+        if not ok:
+            raise RuntimeError(f"Frozen numerical reference failed; no recalibration allowed: {reason}")
+
     def _lock_verified_golden_reference(self) -> None:
         if self.reference_pack:
             self.reference_pack_sha256 = load_pack(self, self.reference_pack)
-            ok, reason, _, _ = self._run_golden_accuracy(record_reference=False, allow_bf16_ulp=True)
-            (self.run_dir / 'reference_validation.json').write_text(json.dumps({
-                'ts': time.time(), 'passed': bool(ok), 'reason': reason,
-                'reference_pack_sha256': self.reference_pack_sha256,
-                'scope': 'frozen numerical screen; not end-task qualification'}, indent=2))
-            if not ok:
-                raise RuntimeError(f"Frozen numerical reference failed; no recalibration allowed: {reason}")
+            self._validate_frozen_reference()
             return
         self._tokenize_golden_texts_via_server()
         ok1, msg1, tok1, bytes1 = self._run_golden_accuracy(record_reference=True)

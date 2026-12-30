@@ -98,6 +98,8 @@ For a managed Git checkout the scheduler journals a single publication intent be
 
 The board rebuilds its decision index from `attempts.jsonl` and applies only the tail newer than the last durable snapshot to aggregate counters. The 30 most recent rejections are a display window. Terminal IDs without a physical attempt are retained in the snapshot so cancellation and shared receipts remain idempotent after a restart.
 
+On resume, the controller checks the published Git revision, launch, topology, workload and recorded search settings before starting workers. It restores the full workflow state and prior screening measurements, then verifies the winner against the frozen reference pack without recalibration. An older bootstrap-only run may identify its reference by the original output digest. Downtime counts against the search budget. An explicit extension increases the total minutes from the original start.
+
 ## Measurement evidence
 
 The scheduler owns submissions and diagnostic probes. The runtime labels the actual exit from verification. The board persists aggregate counters in `shared_board.json` under `micro_metrics`, outside agent snapshots, evolution inputs and stopping rules.
