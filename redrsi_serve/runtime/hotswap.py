@@ -50,6 +50,7 @@ from redrsi_serve.governance.gate import Gate
 from redrsi_serve.runtime.evaluation import evaluate_full_batch
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
+from redrsi_serve.publication import Publication
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
 from redrsi_serve.runtime.hardware import (
@@ -89,6 +90,7 @@ class CandidateTransaction:
     result: Optional[Dict[str, Any]] = None
     committed_candidate: str = ""
     hot_commit_attempted: bool = False
+    publication: Optional[Publication] = None
 
 
 class EngineHotSwapMixin:
@@ -334,7 +336,15 @@ class EngineHotSwapMixin:
 
     def _restore(self, tx, *, dirty=None, revert_hook=True):
         self._eval_phase("rollback")
-        self._restore_candidate(tx.saved, tx.update.request, tx.update.sources, tx.committed_candidate)
+        if tx.publication:
+            # The Git process can move HEAD before returning a status.
+            tx.publication.inspect_head()
+            if tx.publication.head != tx.publication.data["parent"]:
+                tx.committed_candidate = tx.publication.head
+        self._restore_candidate(tx.saved, tx.update.request, tx.update.sources, tx.committed_candidate,
+                                reset_index=tx.publication is not None)
+        if tx.publication:
+            tx.publication.path.unlink(missing_ok=True)
         self.slot.rollback(dirty=tx.update.restart if dirty is None else dirty, revert_hook=revert_hook)
 
     def rollback(self, tx: CandidateTransaction):
@@ -620,27 +630,37 @@ class EngineHotSwapMixin:
         try:
             self._eval_phase("commit")
             cand_tok_s = tx.receipt.metrics["output_tok_s"]
-            commit_sha = self._git_commit_accepted(tx.update.request, cand_tok_s)
-            if commit_sha != tx.saved.head:
-                tx.committed_candidate = commit_sha
-            if not tx.update.restart and self._has_hot_code_channel():
-                tx.hot_commit_attempted = True
-                self.slot.commit()
-            self._server_dirty = False
             tel = tx.telemetry
-            if tel["probe_ms"] > 0:
-                self.best_probe_ms = tel["probe_ms"]
-            if tel.get("wave_ms", 0) > 0:
-                self.best_wave_ms = min(tel["best_wave_ms"], tel["wave_ms"])
-            with contextlib.suppress(Exception):
-                self.refresh_accepted_runtime_launch()
+            needs_ack = not tx.update.restart and self._has_hot_code_channel()
             result = {
                 "accepted": True, "apply_mode": tx.update.mode,
                 "unit_test_passed": True, "byte_exact_passed": True,
                 "after_ms": tx.receipt.metrics["latency_ms"], "after_tok_s": cand_tok_s,
-                "probe_ms": self.best_probe_ms, "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
-                "git_commit": commit_sha, "updated_launch": dict(self.launch_cfg), "eval_telemetry": tel,
+                "probe_ms": tel["probe_ms"] if tel["probe_ms"] > 0 else self.best_probe_ms,
+                "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
+                "updated_launch": dict(self.launch_cfg), "eval_telemetry": tel,
             }
+            board = getattr(self, "_publication_board", None)
+            if board is not None and (self.engine_dir / ".git").exists():
+                self._require_clean_index()
+                tx.publication = Publication.begin(board, self, tx, result, needs_ack)
+            commit_sha = self._git_commit_accepted(tx.update.request, cand_tok_s)
+            if commit_sha != tx.saved.head:
+                tx.committed_candidate = commit_sha
+            result["git_commit"] = commit_sha
+            if needs_ack:
+                tx.hot_commit_attempted = True
+                self.slot.commit()
+            if tx.publication:
+                result["gpu_eval_sec"] = round(time.monotonic() - tx.started, 2)
+                tx.publication.confirm(board)
+            self._server_dirty = False
+            self.best_probe_ms = result["probe_ms"]
+            if tel.get("wave_ms", 0) > 0:
+                self.best_wave_ms = min(tel["best_wave_ms"], tel["wave_ms"])
+            with contextlib.suppress(Exception):
+                self.refresh_accepted_runtime_launch()
+            result["gpu_eval_sec"] = round(time.monotonic() - tx.started, 2)
         except Exception as exc:
             return self._failed_candidate(tx, exc)
         return self._finish_candidate(tx, result)

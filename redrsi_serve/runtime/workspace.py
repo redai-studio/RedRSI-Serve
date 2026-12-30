@@ -51,6 +51,7 @@ from redrsi_serve.engine_taxonomy import (
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
+from redrsi_serve.publication import restore_files
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
 from redrsi_serve.runtime.hardware import (
@@ -923,23 +924,10 @@ class EngineWorkspaceMixin:
                     return f"Unit test failed:\n{comb_ut.strip()[-420:]}"
         return None
 
-    def _restore_candidate(self, saved: WorkspaceSnapshot, req, sources_map, committed_candidate) -> None:
-        if committed_candidate:
-            # Preserve the failed candidate for audit without promoting it
-            # on the accepted branch. CAS protects an externally moved HEAD.
-            ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
-            subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
-            subprocess.run(['git','update-ref','HEAD',saved.head,committed_candidate],
-                           cwd=self.engine_dir,check=True,capture_output=True)
-            owned_paths=sorted(set(sources_map)|{p.name for p in saved.metadata})
-            subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
-        for fp, raw_b in saved.files.items():
-            fp.write_bytes(raw_b)
-        for fp, raw_b in saved.metadata.items():
-            if raw_b is None:
-                fp.unlink(missing_ok=True)
-            else:
-                fp.write_bytes(raw_b)
+    def _restore_candidate(self, saved: WorkspaceSnapshot, req, sources_map, committed_candidate, *, reset_index=False) -> None:
+        root = self.engine_dir.resolve()
+        restore_files(root, saved.head, req.req_id, {**saved.files, **{root / p.name: raw for p, raw in saved.metadata.items()}},
+                      committed_candidate, reset_index=reset_index)
         if (self.decode_host or self.peer_hosts) and sources_map:
             with contextlib.suppress(Exception):
                 self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
@@ -948,13 +936,18 @@ class EngineWorkspaceMixin:
         self.prefill_overrides = dict(saved.prefill)
         self.decode_overrides = dict(saved.decode)
 
-    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+    def _require_clean_index(self) -> None:
         # The evaluator owns an isolated worktree. Never absorb bytecode,
         # compiler caches, logs, or somebody else's staged work into a win.
         staged = subprocess.run(['git','diff','--cached','--name-only'],cwd=self.engine_dir,
                                 capture_output=True,text=True,check=True)
         if staged.stdout.strip():
             raise RuntimeError('Refusing acceptance with pre-existing staged changes')
+
+    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+        pending = getattr(getattr(self, "_active_candidate", None), "publication", None)
+        if not pending:
+            self._require_clean_index()
         launch_snap = self.engine_dir / "orsi_accepted_launch.json"
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         snapshots=[launch_snap,stage_snap]
@@ -979,9 +972,14 @@ class EngineWorkspaceMixin:
                 diff.check_returncode()
             if diff.returncode==1:
                 msg = f"[{req.role}] {req.target_scope} -> {tok_s:.1f} tok/s: {req.hypothesis[:72]}"
-                subprocess.run(['git','commit','-m',msg],cwd=self.engine_dir,capture_output=True,check=True)
-            return self.current_git_head()
+                command = ["git", "commit", "-m", msg]
+                if pending:
+                    command.extend(["-m", pending.data["marker"]])
+                subprocess.run(command, cwd=self.engine_dir, capture_output=True, check=True)
+            return pending.inspect_head() if pending else self.current_git_head()
         except Exception:
+            if pending:
+                raise  # The transaction restores the index after checking HEAD ownership.
             subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
             for path,content in before.items():
                 if content is None:path.unlink(missing_ok=True)

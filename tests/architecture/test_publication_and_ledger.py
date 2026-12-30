@@ -21,6 +21,7 @@ from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
 
 from tests._support import init_git
 from tests.architecture import _helpers
+from tests.architecture._helpers import PowerLoss
 
 
 class VerifyPublishSplitTests(_helpers.VerifyPublishSplitTests):
@@ -313,3 +314,153 @@ class PublishedSourceTests(unittest.TestCase):
         (view / "link.py").symlink_to(self.file)
         targets = [{"file": "../engine/" + self.path}, {"file": "link.py"}]
         self.assertEqual(inspect_source_spans(view, targets), {})
+
+
+class PublicationRecoveryTests(_helpers.PublicationRecoveryTests):
+    """Crash boundaries of a real Git publication and the single-slot Board."""
+
+    def test_interruption_before_git_staging_restores_sources(self):
+        self.e._git_commit_accepted = Mock(side_effect=PowerLoss)
+        with self.assertRaises(PowerLoss):
+            self.publish()
+        self.assert_old()
+
+    def test_precommit_discards_only_owned_staging(self):
+        self.crash_at_git(False)
+        (self.root / "other").write_text("unrelated")
+        self.git("add", "other")
+        self.restart()
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "other")
+        self.assertEqual(self.file.read_bytes(), b"value = 1\r\n")
+        self.assertFalse((self.root / "orsi_accepted_launch.json").exists())
+
+    def test_git_updated_head_before_ack_is_not_acceptance(self):
+        self.crash_at_git(True)
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.parent)
+        self.assert_old()
+        self.assertEqual(self.git("show", "refs/orsi/rejected/id:layer.py"), "value = 2")
+
+    def test_git_status_failure_after_moving_head_rolls_back(self):
+        original = self.e._git_commit_accepted
+
+        def fail(*args):
+            original(*args)
+            raise OSError("Git status unavailable")
+
+        self.e._git_commit_accepted = fail
+        with patch("redrsi_serve.engine._http_json", return_value={}):
+            result = self.publish()
+        self.assertEqual(result["measurement_terminal"], "commit_failed")
+        self.assert_old()
+
+    def test_cold_commit_needs_no_hot_ack(self):
+        self.e.requires_structural_reload.return_value = True
+        self.e.start_or_restart_server = Mock()
+        self.crash_at_git(True)
+        self.assert_published_once()
+
+    def test_ack_before_scheduler_accounting_is_replayed(self):
+        result = self.publish()
+        self.assertTrue(result["accepted"])
+        self.assertEqual(self.events[-1], "commit")
+        self.assertFalse(self.journal.exists())
+        self.assert_published_once()
+
+    def test_ack_durable_before_runtime_refresh(self):
+        self.e.refresh_accepted_runtime_launch.side_effect = PowerLoss
+        with self.assertRaises(PowerLoss):
+            self.publish()
+        self.assertEqual(self.events[-1], "commit")
+        self.assert_published_once()
+
+    def test_normal_receipt_is_returned_and_accounted_once(self):
+        result = self.publish()
+        self.board.best_probe_ms = result["probe_ms"]
+        rec = self.scheduler._record_candidate_result(self.req, result, result["gpu_eval_sec"])
+        self.assertEqual(rec.eval_telemetry, result["eval_telemetry"])
+        self.assertEqual(rec.gpu_eval_sec, result["gpu_eval_sec"])
+        self.assertEqual(self.events.count("commit"), 1)
+        self.assertFalse(self.pending.exists())
+        self.assert_published_once()
+
+    def test_scheduler_does_not_reject_a_win_when_journal_write_fails(self):
+        original = Path.open
+
+        def fail(path, mode="r", *args, **kwargs):
+            if path == self.journal and mode == "a":
+                raise OSError("journal unavailable")
+            return original(path, mode, *args, **kwargs)
+
+        self.scheduler.start()
+        try:
+            with patch.object(Path, "open", fail), patch(
+                "redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene",
+                return_value=(True, "", {"layer.py": "value = 2\n"}),
+            ), self.assertRaisesRegex(OSError, "journal unavailable"):
+                self.scheduler.submit(self.req).result(timeout=10)
+        finally:
+            self.scheduler.stop(wait=True)
+        self.board.finalize_shutdown()
+        self.assertEqual(self.board.status, "stopped_error")
+        self.assertFalse(self.board.rejected_ledger)
+        self.assert_published_once()
+
+    def test_interrupted_board_replace_keeps_one_attempt(self):
+        result = self.publish()
+        self.board.best_probe_ms = result["probe_ms"]
+        replace = Path.replace
+
+        def cut(path, target):
+            if target == self.board.board_file:
+                raise PowerLoss
+            return replace(path, target)
+
+        with patch.object(Path, "replace", cut), self.assertRaises(PowerLoss):
+            self.scheduler._record_candidate_result(self.req, result, result["gpu_eval_sec"])
+        self.assertEqual(len(self.journal.read_text().splitlines()), 1)
+        self.assert_published_once()
+
+    def test_board_already_durable_before_pending_cleanup(self):
+        result = self.publish()
+        self.board.best_probe_ms = result["probe_ms"]
+        unlink = Path.unlink
+
+        def cut(path, *args, **kwargs):
+            if path == self.pending:
+                raise PowerLoss
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", cut), self.assertRaises(PowerLoss):
+            self.scheduler._record_candidate_result(self.req, result, result["gpu_eval_sec"])
+        self.assertEqual(json.loads(self.board.board_file.read_text())["accepted_count"], 1)
+        self.assert_published_once()
+
+    def test_confirmed_publication_requires_its_exact_head(self):
+        self.assertTrue(self.publish()["accepted"])
+        self.file.write_text("value = 3\n")
+        self.git("commit", "-qa", "--amend", "--no-edit")  # Same parent and marker, different commit.
+        head = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(RuntimeError, "HEAD"):
+            self.restart()
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_foreign_head_is_neither_accepted_nor_reset(self):
+        self.crash_at_git(False)
+        self.git("commit", "-qm", "unrelated")
+        head = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(RuntimeError, "HEAD"):
+            self.restart()
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_missing_ack_rolls_back_and_remains_rejected(self):
+        original = self.e._send_hook_cmd
+        self.e._send_hook_cmd = lambda cmd, **kw: ((False, {"error": "lost ack"})
+                                                  if cmd["action"] == "commit" else original(cmd, **kw))
+        with patch("redrsi_serve.engine._http_json", return_value={}):
+            result = self.publish()
+        self.assertEqual(result["measurement_terminal"], "commit_failed")
+        rec = self.scheduler._record_candidate_result(self.req, result, result["gpu_eval_sec"])
+        self.assertFalse(rec.accepted)
+        self.assert_old()
+        self.assertEqual(len(self.restart().rejected_ledger), 1)

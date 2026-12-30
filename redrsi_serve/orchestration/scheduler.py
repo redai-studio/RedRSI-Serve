@@ -99,6 +99,7 @@ class CentralGPUScheduler:
         self._idle_started = None
         self._no_ready_total_sec = 0.0
         self.engine.eval_phase_callback = self._publish_eval_phase
+        self.engine._publication_board = board
 
     def _measurement_inputs(self):
         fields = ("engine_kind", "reference_pack_sha256", "speed_requests", "speed_concurrency",
@@ -329,7 +330,8 @@ class CentralGPUScheduler:
                 elif done.exception() is not None:
                     error = done.exception()
                     terminal = "interrupted" if isinstance(error, InterruptedError) else "submission_failed"
-                    self.board.observe_candidate(owner.req_id, terminal)
+                    if not self.board.has_pending_publication(owner.req_id):
+                        self.board.observe_candidate(owner.req_id, terminal)
                     if result.set_running_or_notify_cancel():
                         result.set_exception(error)
                 else:
@@ -546,9 +548,9 @@ class CentralGPUScheduler:
                 )
                 fut.set_result(rec)
                 return
+            # The slot resolves automatic recapture from this tier. Do not rewrite
+            # the caller's explicit/automatic input between admission and publication.
             req.resolved_eval_tier = cls_res.tier
-            if req.recapture_decode_graph is None and cls_res.is_hot:
-                req.recapture_decode_graph = cls_res.recapture_decode_graph
             is_cold = cls_res.tier == TIER_COLD_RESTART
         else:
             is_cold = bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys)
@@ -781,6 +783,7 @@ class CentralGPUScheduler:
             )
             is_cold = item.priority == 2
             measured_eval_s: Optional[float] = None
+            published = False
             try:
                 # A queued request may now target an already measured successor.
                 dup_info = self.board.check_duplicate(req)
@@ -830,6 +833,7 @@ class CentralGPUScheduler:
                         current_best_ms=self.board.current_best_ms,
                         min_gain_pct=self.min_gain_pct,
                     )
+                    published = bool(res.get("accepted"))
                     tel = res.setdefault("eval_telemetry", {})
                     tel.update(queue_wait_sec=round(queue_wait_sec, 3), cpu_precheck_sec=round(item.cpu_precheck_sec, 3))
                     if res.get("accepted") and res.get("probe_ms"):
@@ -890,6 +894,11 @@ class CentralGPUScheduler:
                 fut.set_result(rec)
             except Exception as exc:
                 self.board.set_gpu_lock_state(locked=False, ready_queue_depth=self._ready_q.qsize())
+                if published or self.board.has_pending_publication(req.req_id):
+                    self.board.request_failure(f"Accepted publication interrupted, resume to recover: {exc}")
+                    if not fut.done():
+                        fut.set_exception(exc)
+                    continue
                 rec = self.board.record_attempt(
                     req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}",
                     measurement_terminal="interrupted" if isinstance(exc, InterruptedError) else "runtime_failed",

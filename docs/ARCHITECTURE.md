@@ -94,6 +94,8 @@ The scheduler holds the same accelerator lock throughout `apply_verify_and_commi
 
 Preparation failures and rejected measurements roll back automatically. A runtime interruption has no Gate verdict. A failed worker acknowledgement preserves the rejected commit under `refs/orsi/rejected/`, conditionally restores the parent and requires service recovery. A closed transaction cannot publish again.
 
+For a managed Git checkout the scheduler journals a single publication intent before staging. A unique commit trailer binds a child to its parent. A hot publication additionally requires a durable worker acknowledgement. On restart, the board replays a confirmed receipt once, or rolls back only the owned files and unacknowledged commit. An unrelated HEAD stops recovery. The intent is removed after the board snapshot is replaced.
+
 ## Measurement evidence
 
 The scheduler owns submissions and diagnostic probes. The runtime labels the actual exit from verification. The board persists aggregate counters in `shared_board.json` under `micro_metrics`, outside agent snapshots, evolution inputs and stopping rules.
