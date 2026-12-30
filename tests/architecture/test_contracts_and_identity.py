@@ -4,12 +4,15 @@ import tempfile
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.governance.contracts import (
     AttemptRecord, Candidate, CudaExtensionSpec, ExecutionIdentity, FileEdit,
     GateVerdict, MeasurementReceipt, PatchRequest, Snapshot,
 )
+from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
 
 
 class ImmutableContractsTests(unittest.TestCase):
@@ -133,3 +136,58 @@ class CandidateIdentityTests(unittest.TestCase):
                     edits=a.all_edits(), launch_updates={"b": 2, "a": 1})
         self.record(a)
         self.assertIsNotNone(self.board.check_duplicate(b))
+
+
+class MeasurementIdentityTests(unittest.TestCase):
+    """A previous decision is evidence only for the same parent and workload."""
+
+    def setUp(self):
+        self.board = _measurement_board(self, "a", {"size": 8})
+        self.req = PatchRequest("r", "agent", "schedule", "launch", "test", launch_updates={"cap": 2})
+        self.engine = SimpleNamespace(reference_pack_sha256="ref", speed_requests=16, speed_concurrency=8,
+                                      engine_kind="sglang", model_path=Path("/model"))
+        self.scheduler = CentralGPUScheduler(self.engine, self.board)
+        self.addCleanup(self.scheduler.stop, True)
+
+    def reject(self):
+        self.board.record_attempt(self.req, accepted=False, apply_mode="hot_sched",
+                                  after_ms=102, measurement_terminal="performance_rejected")
+        self.assertIsNotNone(self.board.check_duplicate(replace(self.req, req_id="retry")))
+
+    def test_same_patch_is_eligible_again_on_new_commit(self):
+        self.reject()
+        other = replace(self.req, req_id="other", launch_updates={"size": 10})
+        self.board.record_attempt(other, accepted=True, apply_mode="hot_code", after_ms=90, after_tok_s=1100, git_commit="b")
+        self.assertIsNone(self.board.check_duplicate(self.req))
+        self.assertIsNone(self.board.check_duplicate(other))  # Its receipt belongs to a, too.
+
+    def test_a_cpu_rejection_does_not_blacklist_a_successor_published_during_the_check(self):
+        self.engine.engine_dir = self.board.run_dir
+        def stale_check(*args, **kwargs):
+            self.board.current_commit = "b"
+            return False, "old source did not match", {}
+        with patch("redrsi_serve.orchestration.scheduler._resolve_acl_verifier", return_value=stale_check):
+            self.assertFalse(self.scheduler.submit(self.req).result(timeout=3).accepted)
+        self.assertIsNone(self.board.check_duplicate(self.req))
+
+    def test_published_launch_is_part_of_the_parent(self):
+        self.reject()
+        self.board.current_launch = {"size": 16}
+        self.assertIsNone(self.board.check_duplicate(self.req))
+
+    def test_measurement_inputs_are_bound_after_scheduler_construction(self):
+        self.reject()
+        for field, new in (("reference_pack_sha256", "ref2"), ("speed_requests", 32),
+                           ("speed_concurrency", 4), ("engine_kind", "vllm"), ("model_path", Path("/other"))):
+            with self.subTest(field=field):
+                old = getattr(self.engine, field)
+                setattr(self.engine, field, new)
+                self.assertIsNone(self.board.check_duplicate(self.req))
+                setattr(self.engine, field, old)
+
+    def test_transient_runtime_and_scheduler_data_do_not_change_identity(self):
+        self.reject()
+        self.engine.launch_cfg = {"uncommitted": 1}
+        self.engine._server_dirty = True
+        self.board.update_scheduler_state({"ready": ["other"]})
+        self.assertIsNotNone(self.board.check_duplicate(self.req))

@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.board import (
@@ -60,6 +61,8 @@ class CentralGPUScheduler:
     ) -> None:
         self.engine = engine
         self.board = board
+        # The reference can be loaded after the scheduler is constructed.
+        self.board.measurement_inputs = self._measurement_inputs
         self.min_gain_pct = min_gain_pct
         self.evolver = evolver
         self.team_mgr_ref: Optional[Any] = None
@@ -93,6 +96,14 @@ class CentralGPUScheduler:
         self._idle_started = None
         self._no_ready_total_sec = 0.0
         self.engine.eval_phase_callback = self._publish_eval_phase
+
+    def _measurement_inputs(self):
+        fields = ("engine_kind", "reference_pack_sha256", "speed_requests", "speed_concurrency",
+                  "speed_input_len", "speed_output_len", "workload_mode", "shared_prefix_tokens",
+                  "input_len_buckets", "agent_session_spec", "strict_measurement", "slo_contract",
+                  "peer_hosts", "decode_host", "gpu_count")
+        return {"model_path": str(getattr(self.engine, "model_path", "")),
+                **{k: getattr(self.engine, k, None) for k in fields}}
 
     def _publish_eval_phase(self, phase):
         item = self._active_item
@@ -263,7 +274,7 @@ class CentralGPUScheduler:
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
         fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
-        fp = req.execution_fingerprint()
+        fp = self.board.execution_key(req)
         self.board.observe_counts("scheduler", submissions=1)
 
         # Only exceptional futures bypass record_attempt. Never acquire the
@@ -412,25 +423,28 @@ class CentralGPUScheduler:
         cpu_started = time.monotonic()
         if fut.cancelled():
             return
+        # A publication can finish while a CPU check runs. Keep its decision on the original parent.
+        with self.board._lock:
+            record = partial(self.board.record_attempt, _fingerprint=self.board.execution_key(req))
+            dup_info = self.board.check_duplicate(req)
         stop_now, stop_why = self.board.should_stop()
         if stop_now or self._stop_ev.is_set():
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}",
                 measurement_terminal="interrupted",
             )
             fut.set_result(rec)
             return
 
-        dup_info = self.board.check_duplicate(req)
         if dup_info:
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Duplicate patch ({dup_info})"
             )
             fut.set_result(rec)
             return
 
         if hasattr(self.engine, "is_effective_noop") and self.engine.is_effective_noop(req):
-            rec = self.board.record_attempt(req, accepted=False, apply_mode="precheck_reject",
+            rec = record(req, accepted=False, apply_mode="precheck_reject",
                                             reject_reason="No effective runtime change: requested values already match the accepted workers")
             fut.set_result(rec)
             return
@@ -447,7 +461,7 @@ class CentralGPUScheduler:
             cold_only_runtime=cold_only_rt,
         )
         if not ok:
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason
             )
             fut.set_result(rec)
@@ -479,7 +493,7 @@ class CentralGPUScheduler:
                 req, cls_res, require_explicit_declaration=False
             )
             if not ok_tier:
-                rec = self.board.record_attempt(
+                rec = record(
                     req, accepted=False, apply_mode="precheck_reject", reject_reason=tier_err
                 )
                 fut.set_result(rec)
@@ -499,7 +513,7 @@ class CentralGPUScheduler:
             req.role in ("kernel_attn", "kernel_moe", "kernel_norm", "model_layer")
             or (req.role in ("comm_compile", "spec_graph") and not all_l_keys)
         ):
-            rec = self.board.record_attempt(
+            rec = record(
                 req,
                 accepted=False,
                 apply_mode="precheck_reject",
@@ -542,7 +556,7 @@ class CentralGPUScheduler:
             non_macro = [k for k in all_l_keys if k not in HIGH_LEVERAGE_MACRO_KEYS and not k.startswith("speculative_")]
             is_cold_source_or_env_only = not all_l_keys and bool(req.env_updates or req.all_edits())
             if non_macro or is_cold_source_or_env_only:
-                rec = self.board.record_attempt(
+                rec = record(
                     req,
                     accepted=False,
                     apply_mode="precheck_reject",
@@ -584,7 +598,7 @@ class CentralGPUScheduler:
                 if not block_cold:
                     self._cold_in_flight += 1
             if block_cold:
-                rec = self.board.record_attempt(
+                rec = record(
                     req,
                     accepted=False,
                     apply_mode="precheck_reject",
@@ -606,7 +620,7 @@ class CentralGPUScheduler:
                 if is_cold:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
-                rec=self.board.record_attempt(req,accepted=False,apply_mode='precheck_reject',
+                rec=record(req,accepted=False,apply_mode='precheck_reject',
                     reject_reason='Native CPU configuration validation: '+native['reason'],
                     eval_telemetry={'native_preflight':native,'cpu_precheck_sec':round(time.monotonic()-cpu_started,4)})
                 fut.set_result(rec)
@@ -632,7 +646,7 @@ class CentralGPUScheduler:
                 if is_cold:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
-                rec = self.board.record_attempt(
+                rec = record(
                     req, accepted=False, apply_mode="compile_reject", reject_reason=c_err
                 )
                 fut.set_result(rec)
@@ -717,6 +731,13 @@ class CentralGPUScheduler:
             is_cold = item.priority == 2
             measured_eval_s: Optional[float] = None
             try:
+                # A queued request may now target an already measured successor.
+                dup_info = self.board.check_duplicate(req)
+                if dup_info:
+                    fut.set_result(self.board.record_attempt(
+                        req, accepted=False, apply_mode="precheck_reject",
+                        reject_reason=f"Duplicate patch ({dup_info})"))
+                    continue
                 is_cold = (self.engine.requires_structural_reload(req) if hasattr(self.engine, 'requires_structural_reload')
                            else bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys))
                 # CPU filtering is advisory; never bypass rebase/accuracy/full

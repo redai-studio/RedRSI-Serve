@@ -57,7 +57,7 @@ redrsi_serve/
 
 ## Identity and evidence
 
-A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The legacy `normalized_fingerprint()` is a coarse similarity hint. The board and scheduler use `execution_fingerprint()` for exact edit locations, source bytes, extension flags, launch and validation inputs.
+A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The legacy `normalized_fingerprint()` is a coarse similarity hint. The board and scheduler bind `execution_fingerprint()` (exact edit locations, source bytes, extension flags, launch and validation inputs) to the published revision, launch, device binding, workload and reference pack. CPU checks retain their original parent. The GPU consumer checks again against the current parent before execution.
 
 An `ExecutionIdentity` names the exact deployment, workload, reference and device binding. It excludes queue position, proposer and promotion threshold. A `MeasurementReceipt` carries measured values. A `GateVerdict` describes eligibility for publication. Converting an existing `AttemptRecord` preserves its historical publication fields separately, including absent measurements. A new receipt alone cannot reconstruct a publication record.
 

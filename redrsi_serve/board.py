@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.device_observer import DeviceTimeline
+from redrsi_serve.reference_pack import digest
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
@@ -104,6 +105,7 @@ class SharedOptimizationBoard:
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
         self._seen_fingerprints: Dict[str, str] = {}
+        self.measurement_inputs = dict  # Bound by the scheduler, after board construction.
 
         self.agent_live: Dict[str, Dict[str, Any]] = {}
         self.deepseek_live: Dict[str, Any] = {
@@ -402,10 +404,16 @@ class SharedOptimizationBoard:
                 self.in_flight_claims.pop(target_scope, None)
                 self._persist_unlocked()
 
-    def check_duplicate(self, req: PatchRequest) -> Optional[str]:
-        fp = req.execution_fingerprint()
+    def execution_key(self, req: PatchRequest) -> str:
+        """Bind the proposal to the published parent, never the tentative worker state."""
         with self._lock:
-            return self._seen_fingerprints.get(fp)
+            return digest((self.current_commit, self.current_launch, self.model_name,
+                           self.gpu_name, self.tp_size, self.measurement_inputs(),
+                           req.execution_fingerprint()))
+
+    def check_duplicate(self, req: PatchRequest) -> Optional[str]:
+        with self._lock:
+            return self._seen_fingerprints.get(self.execution_key(req))
 
     def record_attempt(
         self,
@@ -423,6 +431,7 @@ class SharedOptimizationBoard:
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
         measurement_terminal: str = "",
+        _fingerprint: str = "",
     ) -> AttemptRecord:
         with self._lock:
             self._seq += 1
@@ -434,7 +443,7 @@ class SharedOptimizationBoard:
             elif after_ms and after_ms > 0 and before_ms > 0:
                 speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
 
-            fp = req.execution_fingerprint()
+            fp = _fingerprint or self.execution_key(req)
             tel_dict = dict(eval_telemetry or {})
             rec = AttemptRecord(
                 seq_id=self._seq,
