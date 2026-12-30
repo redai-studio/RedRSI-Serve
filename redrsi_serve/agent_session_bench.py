@@ -49,6 +49,11 @@ def percentile_linear(vals: List[float], p: float) -> float:
     return s[f] + (k - f) * (s[c] - s[f])
 
 
+def session_score(expected_tokens: int, agent_ttft_p90: float) -> float:
+    """The session objective is inverse P90 TTFT, independent of wall throughput."""
+    return round((float(max(1, expected_tokens)) * 1000.0) / max(1.0, agent_ttft_p90), 2)
+
+
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return (
         struct.pack(">I", len(data))
@@ -927,10 +932,7 @@ class MultiTurnAgentSessionSuite:
             for _, _, turns in prepared_sessions
             for p, _ in turns
         )
-        effective_score_tok_s = round(
-            (float(max(1, expected_tokens)) * 1000.0) / max(1.0, agent_ttft_p90),
-            2,
-        )
+        effective_score_tok_s = session_score(expected_tokens, agent_ttft_p90)
 
         return {
             "latency_ms": round(agent_ttft_p90, 2),

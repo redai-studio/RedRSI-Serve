@@ -1,5 +1,6 @@
 """Governance layer: typed contracts, zero-trust write sandbox, and hardware roofline model."""
 
+from redrsi_serve.governance.benchmark import Benchmark, FullBatchBenchmark, Trial
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
@@ -12,6 +13,7 @@ from redrsi_serve.governance.contracts import (
     PatchRequest,
     Snapshot,
 )
+from redrsi_serve.governance.gate import Gate
 from redrsi_serve.governance.roofline import (
     HARDWARE_SPECS,
     _clean_hypothesis_text,
@@ -34,14 +36,18 @@ from redrsi_serve.governance.sandbox import (
 __all__ = [
     "ActiveClaim",
     "AttemptRecord",
+    "Benchmark",
     "Candidate",
     "CudaExtensionSpec",
     "ExecutionIdentity",
     "FileEdit",
+    "FullBatchBenchmark",
+    "Gate",
     "GateVerdict",
     "MeasurementReceipt",
     "PatchRequest",
     "Snapshot",
+    "Trial",
     "FROZEN_CORE_PATTERNS",
     "HOT_RESIDENT_KEY_NAMES",
     "IMMUTABLE_LAUNCH_KEYS",

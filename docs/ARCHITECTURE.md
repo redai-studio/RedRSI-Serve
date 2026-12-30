@@ -13,6 +13,8 @@ redrsi_serve/
 │
 ├── governance/                     # Layer 1 — Zero-Trust Contracts, Write Sandbox & Roofline (§4.1)
 │   ├── contracts.py                # Mutable Red records and immutable snapshots, candidates, execution identities, receipts and verdicts
+│   ├── benchmark.py                # Trial planning and aggregation contracts, full-batch default
+│   ├── gate.py                     # Numerical, screening, SLO and promotion rules
 │   ├── sandbox.py                  # Engine-only write ACLs, AST symbol fences, model/engine graph introspector
 │   └── roofline.py                 # Analytical heterogeneous accelerator Speed-of-Light (Roofline) model
 │
@@ -27,7 +29,7 @@ redrsi_serve/
 │   ├── workspace.py                # `EngineWorkspaceMixin`: isolated git worktrees, peer SSH sync, CPU compile
 │   ├── lifecycle.py                # `EngineLifecycleMixin`: worker launch/stop, IPC resident weight-cache daemon
 │   ├── slot.py                     # EngineSlot protocol and native resident engine transitions
-│   ├── evaluation.py               # `EngineEvaluationMixin`: two-level golden lossless gate (Δp) & speed sweeps
+│   ├── evaluation.py               # Numerical evidence collection and benchmark dispatch
 │   ├── hotswap.py                  # `EngineHotSwapMixin`: Tier-1/2/3 hot-swap routing & git commit/revert
 │   └── profiling.py                # `EngineProfilingMixin`: stage waterfall & hardware hotspot trace attribution
 │
@@ -70,6 +72,12 @@ Each `ResidentSGLangEngine` owns one `slot`. The `EngineSlot` protocol exposes `
 | Observed runtime | Current generation, run directory, live process and acknowledged worker evidence. SGLang supplies rank-zero observations per stage. vLLM verifies every expected worker and rank. Stopped, dirty, cold-only and unverified instances have no confirmed runtime ID. |
 
 `inspect()` reads the last native observation without a new worker request. Explicit `verify()` refreshes the handshake independently of numerical acceptance. Startup and accepted-state refresh reuse their existing replies. Native commit and rollback affect resident state only. Recovery before an operator probe retains its separate numerical check.
+
+## Evaluation, Benchmark and Gate
+
+`runtime.evaluation.evaluate` calls `Benchmark.prepare` once. Each `plan_trials` result is an independent batch. The dispatcher returns one receipt per trial ID. Evaluation validates the batch before calling `consume` in plan order, even for out-of-order results. An empty plan ends the measurement with `finalize`. A capacity-search benchmark could select another batch from the previous evidence. A pool dispatcher could execute the batch concurrently. Neither Goodput search nor parallel dispatch is enabled.
+
+The Red candidate path retains its early numerical checks, untimed warmups, diagnostic FastProbe and conditional matched-wave screen. The formal `FullBatchBenchmark` issues exactly one trial. The request benchmark reports whole-batch throughput. The optional session benchmark keeps its P90 TTFT objective and separate wall throughput. The pure Gate checks the error-rate contract first and qualifies a latency at or below `best_ms / (1 + min_gain_pct / 100)`, with the existing 0.35% default. Re-evaluating a receipt never runs inference or publishes a change.
 
 ## Measurement evidence
 

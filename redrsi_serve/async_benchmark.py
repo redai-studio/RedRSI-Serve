@@ -156,3 +156,27 @@ async def run_requests(
         "concurrency_limit": concurrency,
     }
     return list(rows), elapsed, telemetry
+
+
+def summarize_batch(inputs, rows, dt, out_len, client_info, started_ts, finished_ts):
+    """Preserve whole-batch drain time, per-request lengths and Red rounding."""
+    tot_out = sum(r[0] for r in rows)
+    tot_in = sum(len(x[0]) if (isinstance(x, tuple) and len(x) == 2) else len(x) for x in inputs)
+    errs = sum(0 if r[2] else 1 for r in rows)
+    e2es = sorted(r[1] for r in rows)
+    p95_idx = min(len(e2es) - 1, int(len(e2es) * 0.95)) if e2es else 0
+    return {
+        "latency_ms": round(dt * 1000.0, 2),
+        "drain_sec": round(dt, 3),
+        "qps": round(max(0, len(rows) - errs) / dt, 3),
+        "output_tok_s": round(tot_out / dt, 2),
+        "total_tok_s": round((tot_in + tot_out) / dt, 2),
+        "e2e_p50_ms": round(e2es[len(e2es) // 2], 1) if e2es else 0.0,
+        "e2e_p95_ms": round(e2es[p95_idx], 1) if e2es else 0.0,
+        "tpot_est_ms": round((e2es[len(e2es) // 2] / max(1, out_len)), 2) if e2es else 0.0,
+        "error_rate": errs / max(1, len(rows)),
+        "errors":errs,
+        "requests":len(rows),
+        "client_telemetry":client_info,
+        "window_start_ts":started_ts,"window_end_ts":finished_ts,
+    }

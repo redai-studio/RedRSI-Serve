@@ -46,7 +46,9 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
-from redrsi_serve.measurement import require_complete_measurement
+from redrsi_serve.governance.contracts import thaw
+from redrsi_serve.governance.gate import Gate
+from redrsi_serve.runtime.evaluation import evaluate_full_batch
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
@@ -519,17 +521,19 @@ class EngineHotSwapMixin:
                     })
                 return tel
 
-            if probe_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
+            gate = Gate(current_best_ms, float(self.slo_contract["max_error_rate"]), min_gain_pct)
+            probe_verdict = gate.probe(probe_res)
+            if not probe_verdict.passed:
                 tel = _gather_eval_telemetry()
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
-                    "measurement_terminal": "fast_probe_rejected",
+                    "measurement_terminal": probe_verdict.terminal,
                     "accepted": False,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
                     "byte_exact_passed": True,
                     "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"SLO error in FastProbe: error_rate={probe_res['error_rate']} > 0",
+                    "reject_reason": probe_verdict.reason,
                     "eval_telemetry": tel,
                 }
 
@@ -573,28 +577,29 @@ class EngineHotSwapMixin:
                     self._run_matched_wave_screen()
                 self._eval_phase("matched_wave_screen")
                 wave_res = self._run_matched_wave_screen()
-                if wave_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
+                wave_slo = gate.wave_slo(wave_res)
+                if not wave_slo.passed:
                     tel = _gather_eval_telemetry()
                     tel["wave_ms"] = wave_res["latency_ms"]
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
-                        "measurement_terminal": "wave_rejected",
+                        "measurement_terminal": wave_slo.terminal,
                         "accepted": False,
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
                         "byte_exact_passed": True,
                         "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                        "reject_reason": f"SLO error in MatchedWave screen: error_rate={wave_res['error_rate']} > 0",
+                        "reject_reason": wave_slo.reason,
                         "eval_telemetry": tel,
                     }
-                if wave_res["latency_ms"] > best_wave * 1.012:
+                wave_speed = gate.wave_speed(wave_res, best_wave)
+                if not wave_speed.passed:
                     tel = _gather_eval_telemetry()
                     tel["wave_ms"] = wave_res["latency_ms"]
                     tel["best_wave_ms"] = best_wave
-                    w_delta = ((best_wave - wave_res["latency_ms"]) / best_wave) * 100.0
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
-                        "measurement_terminal": "wave_rejected",
+                        "measurement_terminal": wave_speed.terminal,
                         "accepted": False,
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
@@ -602,7 +607,7 @@ class EngineHotSwapMixin:
                         "gpu_eval_sec": round(time.monotonic() - t0, 2),
                         "reject_reason": (
                             f"MatchedWave Rung-1 screen rejected in {round(time.monotonic()-t0,1)}s "
-                            f"({w_delta:+.2f}%, wave {wave_res['latency_ms']}ms vs best {best_wave}ms)"
+                            f"{wave_speed.reason}"
                         ),
                         "eval_telemetry": tel,
                     }
@@ -619,29 +624,33 @@ class EngineHotSwapMixin:
                 )
 
             self._eval_phase("full_benchmark")
-            with runtime_span(self, "formal_window"):
-                s1 = self._run_speed_once()
+            def measure():
+                with runtime_span(self, "formal_window"):
+                    return self._run_speed_once()
+
+            receipt = evaluate_full_batch(measure)
+            s1 = thaw(receipt.metrics)
             tel = _gather_eval_telemetry(s1)
             if wave_res is not None:
                 tel["wave_ms"] = wave_res["latency_ms"]
                 tel["best_wave_ms"] = best_wave
-            if s1["error_rate"] > float(self.slo_contract["max_error_rate"]):
+            verdict = gate.decide(receipt)
+            if verdict.terminal == "full_slo_rejected":
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
-                    "measurement_terminal": "full_slo_rejected",
+                    "measurement_terminal": verdict.terminal,
                     "accepted": False,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
                     "byte_exact_passed": True,
                     "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
+                    "reject_reason": verdict.reason,
                     "eval_telemetry": tel,
                 }
             cand_ms = s1["latency_ms"]
             cand_tok_s = s1["output_tok_s"]
-            threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
 
-            if cand_ms <= threshold_ms:
+            if verdict.passed:
                 self._eval_phase("commit")
                 # Do not clear the resident rollback stack until the candidate
                 # has a real, checked, reproducible source/config commit.
@@ -673,10 +682,9 @@ class EngineHotSwapMixin:
                 }
 
             _rollback_all(mark_server_dirty=needs_structural_restart)
-            delta_pct = ((current_best_ms - cand_ms) / current_best_ms) * 100.0
             dead_note = f" | {tel['dead_code_warning']}" if tel.get("dead_code_warning") else ""
             return {
-                "measurement_terminal": "performance_rejected",
+                "measurement_terminal": verdict.terminal,
                 "accepted": False,
                 "apply_mode": apply_mode,
                 "unit_test_passed": True,
@@ -684,7 +692,7 @@ class EngineHotSwapMixin:
                 "after_ms": cand_ms,
                 "after_tok_s": cand_tok_s,
                 "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                "reject_reason": f"Insufficient full-bench speedup ({delta_pct:+.2f}% < +{min_gain_pct:.2f}%, {cand_ms}ms vs best {current_best_ms}ms){dead_note}",
+                "reject_reason": verdict.reason + dead_note,
                 "eval_telemetry": tel,
             }
 

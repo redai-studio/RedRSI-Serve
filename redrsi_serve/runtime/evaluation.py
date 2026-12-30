@@ -25,10 +25,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from redrsi_serve.agent_session_bench import MultiTurnAgentSessionSuite
-from redrsi_serve.async_benchmark import run_requests
+from redrsi_serve.async_benchmark import run_requests, summarize_batch
 from redrsi_serve.board import (
     CudaExtensionSpec,
     PatchRequest,
@@ -45,7 +45,9 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
-from redrsi_serve.measurement import require_complete_measurement
+from redrsi_serve.governance.benchmark import Benchmark, FullBatchBenchmark, Trial
+from redrsi_serve.governance.contracts import MeasurementReceipt
+from redrsi_serve.governance.gate import compare_outputs, fallback_verdict, teacher_forced_verdict
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
@@ -71,6 +73,39 @@ from redrsi_serve.runtime.hardware import (
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
+
+
+def evaluate(benchmark: Benchmark,
+             dispatch: Callable[[Tuple[Trial, ...]], Iterable[Tuple[str, MeasurementReceipt]]]) -> MeasurementReceipt:
+    """Dispatch one independent batch at a time. Consume evidence in plan order."""
+    benchmark.prepare()
+    seen = set()
+    while True:
+        trials = tuple(benchmark.plan_trials())
+        if not trials:
+            return benchmark.finalize()
+        ids = {trial.trial_id for trial in trials}
+        if len(ids) != len(trials) or seen.intersection(ids):
+            raise ValueError("Duplicate benchmark trial")
+        seen.update(ids)
+        results = {}
+        for trial_id, receipt in dispatch(trials):
+            if trial_id not in ids or trial_id in results or not isinstance(receipt, MeasurementReceipt):
+                raise ValueError("Unexpected or duplicate trial result")
+            results[trial_id] = receipt
+        if results.keys() != ids:
+            raise ValueError("Missing trial result")
+        for trial in trials:
+            benchmark.consume(trial, results[trial.trial_id])
+
+
+def evaluate_full_batch(run_once) -> MeasurementReceipt:
+    """One original Red measurement. No parallel worker or capacity search."""
+    def dispatch(trials):
+        (trial,) = trials
+        return [(trial.trial_id, MeasurementReceipt(run_once()))]
+
+    return evaluate(FullBatchBenchmark(), dispatch)
 
 
 class EngineEvaluationMixin:
@@ -486,47 +521,25 @@ class EngineEvaluationMixin:
             self.golden_first_lps = first_lps
             return _finalize_acc(True, "ok")
 
-        if packed_bytes == self.golden_acc_bytes and all_tokens == self.golden_acc_tokens:
-            return _finalize_acc(True, "byte_exact")
-
-        if not allow_bf16_ulp:
-            for idx, (got, exp) in enumerate(zip(all_tokens, self.golden_acc_tokens)):
-                if got != exp:
-                    first_diff = next((i for i, (a, b) in enumerate(zip(got, exp)) if a != b), 0)
-                    return (
-                        False,
-                        f"Strict byte-exact mismatch on Golden #{idx} pos {first_diff}: {got[first_diff]} != {exp[first_diff]}",
-                        all_tokens,
-                        packed_bytes,
-                    )
-            return False, "UTF-8 output stream differs on host-only edit", all_tokens, packed_bytes
+        verdict = compare_outputs(all_tokens, packed_bytes, self.golden_acc_tokens, self.golden_acc_bytes,
+                                  allow_bf16_ulp)
+        if verdict is not None:
+            return _finalize_acc(verdict.passed, verdict.reason)
 
         if self.golden_tf_lps:
             cand_tf = self._query_teacher_forced_logprobs(concurrency=1)
             if cand_tf is None:
                 return False, 'Teacher-forced reference is frozen but candidate logprobs are unavailable', all_tokens, packed_bytes
-            if cand_tf is not None:
-                mean_p_diff, p95_p_diff, mean_w_kl = self._compute_tf_divergence(cand_tf, self.golden_tf_lps)
-                if (
-                    mean_p_diff <= self.tol_mean_p_diff
-                    and mean_w_kl <= self.tol_w_kl
-                    and p95_p_diff <= self.tol_p95_p_diff
-                ):
-                    return _finalize_acc(True, f"lossless_verified(prob_diff={mean_p_diff:.4f},w_kl={mean_w_kl:.4f})")
-                return (
-                    False,
-                    f"Precision degradation blocked: prob_diff={mean_p_diff:.4f} (tol={self.tol_mean_p_diff}, p95={p95_p_diff:.4f}), weighted_KL={mean_w_kl:.4f}",
-                    all_tokens,
-                    packed_bytes,
-                )
+            verdict = teacher_forced_verdict(self._compute_tf_divergence(cand_tf, self.golden_tf_lps),
+                                             self.tol_mean_p_diff, self.tol_p95_p_diff, self.tol_w_kl)
+            return _finalize_acc(verdict.passed, verdict.reason)
 
         lp0_diffs = [abs(c - r) / max(1.0, abs(r)) for c, r in zip(first_lps, self.golden_first_lps)]
         jaccards = [len(set(got) & set(exp)) / max(1, len(set(got) | set(exp))) for got, exp in zip(all_tokens, self.golden_acc_tokens)]
         mean_lp0 = sum(lp0_diffs) / max(1, len(lp0_diffs))
         mean_jac = sum(jaccards) / max(1, len(jaccards))
-        if mean_lp0 <= 0.08 and mean_jac >= 0.35:
-            return _finalize_acc(True, f"spec_lossless(lp0_err={mean_lp0:.4f},jac={mean_jac:.2f})")
-        return False, f"Speculative precision gate failed (lp0_err={mean_lp0:.4f}, jaccard={mean_jac:.2f})", all_tokens, packed_bytes
+        verdict = fallback_verdict(mean_lp0, mean_jac)
+        return _finalize_acc(verdict.passed, verdict.reason)
 
     def _run_speed_subset(
         self,
@@ -542,26 +555,7 @@ class EngineEvaluationMixin:
         started_ts=time.time()
         rows,dt,client_info=asyncio.run(run_requests(inputs,concurrency,out_len,self.port,self.engine_kind,model_id,timeout=req_timeout))
         finished_ts=time.time()
-        tot_out = sum(r[0] for r in rows)
-        tot_in = sum(len(x[0]) if (isinstance(x, tuple) and len(x) == 2) else len(x) for x in inputs)
-        errs = sum(0 if r[2] else 1 for r in rows)
-        e2es = sorted(r[1] for r in rows)
-        p95_idx = min(len(e2es) - 1, int(len(e2es) * 0.95)) if e2es else 0
-        result = {
-            "latency_ms": round(dt * 1000.0, 2),
-            "drain_sec": round(dt, 3),
-            "qps": round(max(0, len(rows) - errs) / dt, 3),
-            "output_tok_s": round(tot_out / dt, 2),
-            "total_tok_s": round((tot_in + tot_out) / dt, 2),
-            "e2e_p50_ms": round(e2es[len(e2es) // 2], 1) if e2es else 0.0,
-            "e2e_p95_ms": round(e2es[p95_idx], 1) if e2es else 0.0,
-            "tpot_est_ms": round((e2es[len(e2es) // 2] / max(1, out_len)), 2) if e2es else 0.0,
-            "error_rate": errs / max(1, len(rows)),
-            "errors":errs,
-            "requests":len(rows),
-            "client_telemetry":client_info,
-            "window_start_ts":started_ts,"window_end_ts":finished_ts,
-        }
+        result = summarize_batch(inputs, rows, dt, out_len, client_info, started_ts, finished_ts)
         if self.engine_kind=='sglang':
             try:
                 result['worker_observation']=observe_sglang_workers(getattr(self,'_active_log_paths',[]),started_ts,finished_ts,
