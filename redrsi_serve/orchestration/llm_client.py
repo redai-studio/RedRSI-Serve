@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
+import math
 import os
 import pathlib
 import re
@@ -61,6 +63,42 @@ def _is_private_or_local_url(url: str) -> bool:
     )
 
 
+def _count_usage(stats: Counter, usage: Any) -> None:
+    """Count billed retries too. Missing cache accounting is not a cache miss."""
+    if not isinstance(usage, dict) or not usage:
+        return
+
+    def count(value: Any) -> Optional[int]:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return None
+
+    inputs = count(usage.get("prompt_tokens"))
+    outputs = count(usage.get("completion_tokens"))
+    if inputs is not None:
+        stats["input_reported"] += 1
+        stats["input_tokens"] += inputs
+        details = usage.get("prompt_tokens_details")
+        cached = count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        if cached is None:
+            cached = count(usage.get("prompt_cache_hit_tokens"))
+        if cached is not None and cached <= inputs:
+            stats["cache_reported"] += 1
+            stats["cache_eligible_tokens"] += inputs
+            stats["cached_input_tokens"] += cached
+    if outputs is not None:
+        stats["output_reported"] += 1
+        stats["output_tokens"] += outputs
+        details = usage.get("completion_tokens_details")
+        reasoning = count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
+        if reasoning is not None and reasoning <= outputs:
+            stats["reasoning_tokens"] += reasoning
+    cost = usage.get("cost_usd")
+    if type(cost) in (float, int) and 0 <= cost < math.inf:
+        stats["cost_reported"] += 1
+        stats["cost_usd"] += cost
+
+
 class OpenAICompatibleLLMClient:
     """Zero-dependency OpenAI-compatible client with live server load & client speed telemetry."""
 
@@ -111,6 +149,9 @@ class OpenAICompatibleLLMClient:
                 "Missing LLM API endpoint! Set `OPENAI_BASE_URL` and `OPENAI_MODEL` (or `REDRSI_LLM_API_BASE` / `REDRSI_LLM_MODEL`) in `.redrsi.env` or environment."
             )
         self._stats_lock = threading.Lock()
+        self.metrics_board: Optional[SharedOptimizationBoard] = None
+        self._local = threading.local()
+        self._inflight = 0
         self._llm_sem = threading.BoundedSemaphore(max(2, int(os.environ.get("ORSI_LLM_CONCURRENCY", "6"))))
         self.total_calls = 0
         self.reported_usage_calls = 0
@@ -118,6 +159,11 @@ class OpenAICompatibleLLMClient:
         self.reported_completion_tokens = 0
         self.per_agent_usage: Dict[str, Dict[str, int]] = {}
         self._tok_s_sum = 0.0
+
+    @property
+    def last_call_metrics(self) -> Dict[str, Any]:
+        """The last logical call on this thread, including all wire attempts."""
+        return dict(getattr(self._local, "metrics", {}))
 
     def chat_json_with_stats(
         self,
@@ -131,6 +177,30 @@ class OpenAICompatibleLLMClient:
         agent_id: str = "",
         board: Optional[SharedOptimizationBoard] = None,
     ) -> Tuple[Dict[str, Any], float, float]:
+        started = time.monotonic()
+        stats = Counter(logical_calls=1)
+        try:
+            result = self._chat_json(system_prompt, user_prompt, temperature, timeout,
+                                     max_tokens, reasoning_effort, agent_id, board, stats)
+            stats["succeeded"] = 1
+            return result
+        except Exception as exc:
+            stats["failed"] = 1
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                stats["timeouts"] = 1
+            raise
+        finally:
+            stats["wall_sec"] = time.monotonic() - started
+            self._local.metrics = stats
+            sink = board if board is not None else self.metrics_board
+            if sink is not None:
+                sink.observe_counts("llm", **stats)
+                if agent_id:
+                    sink.observe_counts(f"llm_agent:{agent_id}", **stats)
+
+    def _chat_json(self, system_prompt: str, user_prompt: str, temperature: float,
+                   timeout: float, max_tokens: int, reasoning_effort: str, agent_id: str,
+                   board: Optional[SharedOptimizationBoard], stats: Counter) -> Tuple[Dict[str, Any], float, float]:
         import hashlib
         # Reasoning models (e.g. DeepSeek-V4.1-Flash) spend the entire
         # completion budget inside <think> when reasoning_effort is sent, so
@@ -159,14 +229,31 @@ class OpenAICompatibleLLMClient:
         t0 = time.monotonic()
         total_completion = 0
         last_error = ""
+        call_id = uuid.uuid4().hex
         for retry in range(3):
             req = urllib.request.Request(f"{self.api_base}/chat/completions", data=json.dumps(payload).encode(),
                 headers={"Content-Type":"application/json", "Authorization":f"Bearer {self.api_key}"})
+            wait_start = time.monotonic()
             try:
                 with self._llm_sem:
-                    with opener.open(req, timeout=timeout) as response:
-                        body = json.loads(response.read().decode())
+                    send = time.monotonic()
+                    stats["semaphore_wait_sec"] += send - wait_start
+                    stats["attempts"] += 1
+                    stats["retries"] += int(retry > 0)
+                    with self._stats_lock:
+                        self._inflight += 1
+                        concurrency = self._inflight
+                    stats[f"concurrency_{concurrency}"] += 1
+                    try:
+                        with opener.open(req, timeout=timeout) as response:
+                            body = json.loads(response.read().decode())
+                    finally:
+                        wire_sec = time.monotonic() - send
+                        stats["wire_sec"] += wire_sec
+                        with self._stats_lock:
+                            self._inflight -= 1
             except urllib.error.HTTPError as exc:
+                stats["http_errors"] += 1
                 if exc.code != 400:
                     raise
                 details = exc.read().decode(errors="replace")
@@ -179,8 +266,12 @@ class OpenAICompatibleLLMClient:
                     payload.pop("response_format")
                 else:
                     raise
+                stats["parameter_fallbacks"] += 1
                 last_error = "Provider rejected an optional formatting/reasoning parameter"
                 continue
+            stats["responses"] += 1
+            if isinstance(body, dict):
+                _count_usage(stats, body.get("usage"))
             choice = body["choices"][0]
             content = str((choice.get("message") or {}).get("content") or "")
             usage = body.get("usage") or {}
@@ -203,12 +294,17 @@ class OpenAICompatibleLLMClient:
             if usage and agent_id and board is not None:
                 board.record_agent_token_usage(agent_id, int(usage.get("prompt_tokens") or 0), completion)
             audit = {"ts":time.time(), "agent_id":agent_id, "retry":retry, "finish_reason":choice.get("finish_reason"),
+                     "call_id":call_id, "request_sha256":hashlib.sha256(req.data).hexdigest(),
+                     "wire_sec":wire_sec, "semaphore_wait_sec":send-wait_start, "concurrency":concurrency,
                      "max_tokens":payload["max_tokens"], "reasoning_effort":payload.get("reasoning_effort"), "usage":usage,
                      "prompt_sha256":hashlib.sha256((system_prompt+user_prompt).encode()).hexdigest()}
+            invalid_kind = "truncated"
             try:
                 if choice.get("finish_reason") in ("length", "max_tokens"):
                     raise ValueError("Completion was truncated; no candidate may be extracted")
+                invalid_kind = "invalid_json"
                 obj = _extract_json_dict(content)
+                invalid_kind = "placeholder"
                 if any(str(obj.get(k, "")).strip() in ("...", "…") for k in ("action", "summary", "target_scope")):
                     raise ValueError("Response copied placeholder schema instead of a decision")
                 audit["accepted_response"] = True
@@ -218,6 +314,7 @@ class OpenAICompatibleLLMClient:
                     (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
                 return obj, round(elapsed,2), round(total_completion/elapsed,1)
             except ValueError as exc:
+                stats[invalid_kind] += 1
                 last_error = str(exc)
                 audit.update(accepted_response=False, error=last_error)
                 audit_dir = getattr(self, "audit_dir", None)
