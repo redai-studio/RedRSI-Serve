@@ -252,13 +252,18 @@ class WorkflowAndFleetEvolver:
         eval_telemetry: Optional[Dict[str, Any]],
         current_commit: str,
         stage_waterfall: Optional[Dict[str, Any]] = None,
+        gpu_rejected: Optional[bool] = None,
     ) -> None:
         tel = eval_telemetry or {}
+        if gpu_rejected is None:  # Legacy direct callers do not provide a classified receipt.
+            gpu_rejected = not any(k in (reject_reason or "") for k in (
+                "Cold-restart rate gate", "Duplicate patch", "No effective runtime change"))
         with self._lock:
             st = self.agent_stats.setdefault(agent_id, {"role": role})
-            st["consecutive_preflight_blocks"] = 0
-            if int(st.get("precision_rounds_left") or 0) > 0:
-                st["precision_rounds_left"] = max(0, int(st["precision_rounds_left"]) - 1)
+            if accepted or gpu_rejected:
+                st["consecutive_preflight_blocks"] = 0
+                if int(st.get("precision_rounds_left") or 0) > 0:
+                    st["precision_rounds_left"] = max(0, int(st["precision_rounds_left"]) - 1)
 
             if accepted:
                 st["accepts"] = int(st.get("accepts") or 0) + 1
@@ -284,16 +289,12 @@ class WorkflowAndFleetEvolver:
                     {"agent_id": agent_id, "role": role, "speedup_pct": speedup_pct, "commit": current_commit},
                 )
             else:
-                is_transient = any(
-                    k in (reject_reason or "")
-                    for k in ("Cold-restart rate gate", "Duplicate patch", "No effective runtime change")
-                )
-                if not is_transient:
+                if gpu_rejected:
                     st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
 
                 # Harvest 0-call dead symbols so NO agent repeats them!
                 call_counts = tel.get("rebound_call_counts") or {}
-                if isinstance(call_counts, dict) and call_counts:
+                if gpu_rejected and isinstance(call_counts, dict) and call_counts:
                     dead_now = [sym for sym, cnt in call_counts.items() if int(cnt or 0) == 0]
                     if dead_now and len(dead_now) == len(call_counts):
                         st["dead_hits"] = int(st.get("dead_hits") or 0) + 1
@@ -308,7 +309,7 @@ class WorkflowAndFleetEvolver:
                             self.evolved_guardrails.append(f"Dead-Branch Ban: Never edit {added} (verified 0 runtime calls).")
                             self._record_event_unlocked("dead_symbol_blacklisted", msg, {"symbols": added, "agent_id": agent_id})
 
-                if "Hot module deletion/replacement" in (reject_reason or "") or "Hot code swap failed" in (reject_reason or ""):
+                if "Hot module deletion/replacement" in (reject_reason or ""):
                     rule = "Hot-Swap Rule: Keep existing top-level class/function definitions intact; add helpers or mutate methods in-place."
                     if rule not in self.evolved_guardrails:
                         self.evolved_guardrails.append(rule)

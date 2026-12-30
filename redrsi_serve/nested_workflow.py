@@ -1000,10 +1000,6 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
-            is_transient_rej = (not rec.accepted) and any(
-                t in rec.reject_reason
-                for t in ("Cold-restart rate gate", "Connection refused", "timed out", "unrecognized arguments: ----")
-            )
 
             if rec.accepted:
                 self.consecutive_gpu_non_adopt = 0
@@ -1037,7 +1033,7 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
             else:
-                if rec.apply_mode != "precheck_reject" and not is_transient_rej:
+                if rec.seq_id in self.board.gpu_rejections:
                     self.consecutive_gpu_non_adopt += 1
                     self.task_notes.record_round_outcome(
                         round_num=rec.seq_id,

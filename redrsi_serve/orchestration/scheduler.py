@@ -861,6 +861,7 @@ class CentralGPUScheduler:
                                 role=req.role,
                                 target_scope=req.target_scope,
                                 accepted=rec.accepted,
+                                gpu_rejected=rec.seq_id in self.board.gpu_rejections,
                                 speedup_pct=rec.speedup_pct,
                                 after_tok_s=rec.after_tok_s,
                                 reject_reason=rec.reject_reason,
@@ -927,21 +928,18 @@ class CentralGPUScheduler:
         if getattr(self, "_stop_ev", None) is not None and self._stop_ev.is_set():
             return
         try:
-            b_dict = self.board.full_dict()
-            acc = list(b_dict.get("accepted_ledger") or [])
-            rej = list(b_dict.get("rejected_ledger") or [])
-            gpu_rej = [
-                r for r in rej
-                if str(r.get("apply_mode") or "") not in ("precheck_reject", "unit_test_reject", "syntax_reject")
-                and float(r.get("gpu_eval_sec") or 0.0) > 0.05
-            ]
+            with self.board._lock:
+                b_dict = self.board.full_dict()
+                acc = list(self.board.accepted_ledger)
+                gpu_rej = [r for r in self.board.rejected_ledger if r.seq_id in self.board.gpu_rejections]
+                no_gain = sum(t == "performance_rejected" for t in self.board.gpu_rejections.values())
             total_gpu = len(acc) + len(gpu_rej)
             wasted_pct = round(100.0 * len(gpu_rej) / max(1, total_gpu), 2)
 
             tier_counts = {"hot_fast": 0, "hot_graph": 0, "cold_restart": 0}
             for item in acc + gpu_rej:
-                am = str(item.get("apply_mode") or "")
-                rt = str((item.get("eval_telemetry") or {}).get("resolved_eval_tier") or "")
+                am = item.apply_mode
+                rt = str((item.eval_telemetry or {}).get("resolved_eval_tier") or "")
                 if rt == "hot_fast" or am == "hot_sched":
                     tier_counts["hot_fast"] += 1
                 elif rt == "cold_restart" or am == "structural_reload":
@@ -988,7 +986,7 @@ class CentralGPUScheduler:
                 "bottleneck_shares": {"kernel_pct": k_pct, "comm_pct": c_pct, "sched_graph_pct": sg_pct},
                 "total_gpu_trials": total_gpu,
                 "accepted_trials": len(acc),
-                "zero_gain_gpu_trials": len(gpu_rej),
+                "zero_gain_gpu_trials": no_gain,
                 "wasted_trial_pct": wasted_pct,
                 "tier_counts": tier_counts,
             }

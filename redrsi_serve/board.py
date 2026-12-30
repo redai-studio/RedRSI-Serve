@@ -107,6 +107,8 @@ class SharedOptimizationBoard:
         self.in_flight_claims: Dict[str, ActiveClaim] = {}
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
+        # Coalesced consumers share seq_id, not req_id. Keep the terminal out of prompts.
+        self.gpu_rejections: Dict[int, str] = {}
         self._seen_fingerprints: Dict[str, str] = {}
         self.measurement_inputs = dict  # Bound by the scheduler, after board construction.
 
@@ -204,13 +206,14 @@ class SharedOptimizationBoard:
         self._seen_fingerprints.clear()
         self.accepted_ledger.clear()
         self.rejected_ledger.clear()
+        self.gpu_rejections.clear()
         for seq_id in sorted(rows):
             rec, terminal = rows[seq_id]
             if seq_id > self._seq:
                 self._apply_attempt_unlocked(rec, None, terminal)
                 continue
             self._terminal_ids.add(rec.req_id)
-            self._index_attempt(rec)
+            self._index_attempt(rec, terminal)
         return incomplete
 
     def set_environment_metadata(
@@ -528,7 +531,7 @@ class SharedOptimizationBoard:
     def _apply_attempt_unlocked(self, rec, updated_launch, terminal):
         """Fold one journaled attempt into the live Board or a recovered snapshot."""
         self._seq = max(self._seq, rec.seq_id)
-        accepted, apply_mode = rec.accepted, rec.apply_mode
+        accepted = rec.accepted
         after_ms, after_tok_s, git_commit = rec.after_ms, rec.after_tok_s, rec.git_commit
         ag_info = self.agent_live.setdefault(
             rec.agent_id,
@@ -545,12 +548,13 @@ class SharedOptimizationBoard:
                 "dead_path_hits": 0,
             },
         )
-        is_transient = self._index_attempt(rec)
+        is_transient = self._index_attempt(rec, terminal)
+        gpu_rejection = self.gpu_rejections.get(rec.seq_id)
         if not is_transient:
             ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
-            if apply_mode != "precheck_reject":
-                ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
-        if rec.eval_telemetry.get("dead_code_warning"):
+        if accepted or gpu_rejection:
+            ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
+        if gpu_rejection and rec.eval_telemetry.get("dead_code_warning"):
             ag_info["dead_path_hits"] = int(ag_info.get("dead_path_hits") or 0) + 1
 
         if accepted and after_ms is not None and after_tok_s is not None:
@@ -563,10 +567,10 @@ class SharedOptimizationBoard:
             self.consecutive_gpu_no_gain = 0
             ag_info["accepts"] = int(ag_info.get("accepts") or 0) + 1
             ag_info["consecutive_rejects"] = 0
-        else:
-            if apply_mode != "precheck_reject" and not is_transient:
+        elif gpu_rejection:
+            ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
+            if gpu_rejection == "performance_rejected":
                 self.consecutive_gpu_no_gain += 1
-                ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
         ag_info["win_rate_pct"] = round(
             (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
         )
@@ -574,7 +578,7 @@ class SharedOptimizationBoard:
         self.observe_candidate(rec.req_id, terminal)
         self._unlogged_terminal_ids.discard(rec.req_id)
 
-    def _index_attempt(self, rec):
+    def _index_attempt(self, rec, terminal):
         """Use the same eligibility rules during execution and replay."""
         is_transient = (not rec.accepted) and (
             any(
@@ -596,6 +600,13 @@ class SharedOptimizationBoard:
             self._seen_fingerprints[rec.fingerprint] = f"already accepted in #{rec.seq_id}"
         else:
             self.rejected_ledger.append(rec)
+            if terminal in ("dead_branch_rejected", "fast_probe_rejected", "wave_rejected",
+                            "accuracy_rejected", "full_slo_rejected", "performance_rejected"):
+                self.gpu_rejections[rec.seq_id] = terminal
+            elif (terminal in (None, "unclassified") and not is_transient and rec.gpu_eval_sec > 0
+                  and rec.apply_mode in ("hot_code", "hot_sched", "structural_reload")):
+                # Legacy attempts confirm a GPU trial but do not prove a formal no-gain verdict.
+                self.gpu_rejections[rec.seq_id] = "unclassified"
             if not is_transient:
                 self._seen_fingerprints[rec.fingerprint] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
         return is_transient

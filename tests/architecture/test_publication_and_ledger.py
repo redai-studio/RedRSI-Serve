@@ -527,7 +527,7 @@ class FullLedgerTests(unittest.TestCase):
         for i in range(8):
             with self.subTest(i=i):
                 self.assertEqual(b.check_duplicate(self.req(i)), self.board.check_duplicate(self.req(i)))
-        self.assertEqual(b.consecutive_gpu_no_gain, 2)
+        self.assertEqual(b.consecutive_gpu_no_gain, 0)
 
     def test_repeated_terminal_is_idempotent_after_restart_with_and_without_an_attempt(self):
         self.board.observe_candidate("detached", "interrupted")
@@ -546,7 +546,7 @@ class FullLedgerTests(unittest.TestCase):
             b = self.resume()
             self.assertEqual(b.rejected_ledger, self.board.rejected_ledger)
             self.assertEqual(b.agent_live["a"]["submissions"], 2)
-            self.assertEqual(b.consecutive_gpu_no_gain, 1)
+            self.assertEqual(b.consecutive_gpu_no_gain, 0)
             self.assertEqual(b._observations["candidate_terminals"], {"precheck_rejected": 1, "compile_failed": 1})
 
     def test_unknown_torn_row_is_not_discarded(self):
