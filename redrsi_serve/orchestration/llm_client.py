@@ -261,12 +261,17 @@ class OpenAICompatibleLLMClient:
         reasoning_effort: str = "medium",
         agent_id: str = "",
         board: Optional[SharedOptimizationBoard] = None,
+        frontload_reasoning: bool = False,
     ) -> Tuple[Dict[str, Any], float, float]:
         started = time.monotonic()
         stats = Counter(logical_calls=1)
         try:
+            # Reasoning and JSON share the output limit. Borrow from the last retry
+            # without raising the three-response total or the 32768-token ceiling.
+            advance = min(max_tokens, 4096) if frontload_reasoning and max_tokens <= 8192 else 0
+            limits = (max_tokens + advance, min(32768, max_tokens * 2), min(32768, max_tokens * 4) - advance)
             result = self._chat_json(system_prompt, user_prompt, temperature, timeout,
-                                     max_tokens, reasoning_effort, agent_id, board, stats)
+                                     limits, reasoning_effort, agent_id, board, stats)
             stats["succeeded"] = 1
             return result
         except CancelledError:
@@ -289,18 +294,11 @@ class OpenAICompatibleLLMClient:
                     sink.observe_counts(f"llm_agent:{agent_id}", **stats)
 
     def _chat_json(self, system_prompt: str, user_prompt: str, temperature: float,
-                   timeout: float, max_tokens: int, reasoning_effort: str, agent_id: str,
+                   timeout: float, limits: Tuple[int, int, int], reasoning_effort: str, agent_id: str,
                    board: Optional[SharedOptimizationBoard], stats: Counter) -> Tuple[Dict[str, Any], float, float]:
         import hashlib
-        # Reasoning models (e.g. DeepSeek-V4.1-Flash) spend the entire
-        # completion budget inside <think> when reasoning_effort is sent, so
-        # the JSON decision is never emitted (finish_reason=length,
-        # reasoning_tokens == completion_tokens). Measured on the live solver:
-        # reasoning_effort=low/medium -> truncated/no candidate; with thinking
-        # disabled -> immediate valid JSON, finish_reason=stop. Default to a
-        # non-thinking JSON decision; allow explicit opt-in via env for models
-        # that need reasoning. `reasoning_effort` is kept in the signature for
-        # call-site compatibility but is not forwarded by default.
+        # Some endpoints still bill reasoning against the output limit even
+        # when asked to disable thinking. Keep the compatible transport hint.
         disable_thinking = (
             not getattr(self, "_provider_rejects_chat_template_kwargs", False)
             and os.environ.get("REDRSI_LLM_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
@@ -308,7 +306,7 @@ class OpenAICompatibleLLMClient:
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            "temperature": temperature, "max_tokens": max_tokens,
+            "temperature": temperature, "max_tokens": limits[0],
             "response_format": {"type": "json_object"},
         }
         if disable_thinking:
@@ -429,7 +427,9 @@ class OpenAICompatibleLLMClient:
                 stats[invalid_kind] += 1
                 last_error = str(exc)
                 audit.update(accepted_response=False, error=last_error)
-                payload["max_tokens"] = min(32768, payload["max_tokens"]*2)
+                if retry == 2:
+                    break
+                payload["max_tokens"] = limits[stats["responses"]]
                 if not getattr(self, "_provider_rejects_chat_template_kwargs", False):
                     payload["chat_template_kwargs"] = {"thinking": False}
                 payload.pop("reasoning_effort", None)

@@ -769,3 +769,60 @@ class ShutdownAccountingTests(unittest.TestCase):
 
     def test_native_stop_without_visible_content_does_not_retry(self):
         self.rejected_reply("gemini", {"candidates": [{"finishReason": "STOP"}]})
+
+
+class WorkflowBudgetTests(unittest.TestCase):
+    """The workflow must leave room for a JSON answer after billed reasoning."""
+
+    def run_call(self, protocol, stage, initial, required):
+        client = OpenAICompatibleLLMClient("http://localhost", "fixture", "model", protocol=protocol)
+        runner = SimpleNamespace(llm=client, board=Mock(), agent_id="a")
+        sent = []
+
+        def answer(request, timeout):
+            data = json.loads(request.data)
+            cap = data["max_tokens"] if protocol == "openai" else data["generationConfig"]["maxOutputTokens"]
+            sent.append(cap)
+            cut = cap < required
+            text = "" if cut else '{"action":"abstain"}'
+            thought, visible = (cap, 0) if cut else (required - 6, 6)
+            if protocol == "openai":
+                body = {"choices": [{"message": {"content": text}, "finish_reason": "length" if cut else "stop"}],
+                        "usage": {"completion_tokens": thought + visible,
+                                  "completion_tokens_details": {"reasoning_tokens": thought}}}
+            else:
+                body = {"candidates": [{"content": {"parts": [{"text": text}]},
+                                        "finishReason": "MAX_TOKENS" if cut else "STOP"}],
+                        "usageMetadata": {"thoughtsTokenCount": thought, "candidatesTokenCount": visible}}
+            return wire_response(body)
+
+        def call():
+            if stage:
+                return ParallelNestedWorkflowRunner._call_llm(runner, "s", "u", stage=stage, max_tokens=initial)
+            return client.chat_json_with_stats("s", "u", max_tokens=initial)
+
+        with patch.object(_DIRECT_OPENER, "open", side_effect=answer):
+            if required > 32768:
+                with self.assertRaises(WorkflowResponseError):
+                    call()
+            else:
+                self.assertEqual(call()[0], {"action": "abstain"})
+        self.assertEqual(client.last_call_metrics["output_tokens"], sum(min(cap, required) for cap in sent))
+        return sent
+
+    def test_reasoning_and_decision_fit_in_one_workflow_request_on_both_transports(self):
+        for protocol in ("openai", "gemini"):
+            for stage, initial, required in (("investigate", 2048, 3000), ("analyze", 3584, 5000),
+                                             ("implement", 8192, 10000), ("fused", 8192, 10000)):
+                with self.subTest(protocol=protocol, stage=stage):
+                    self.assertEqual(len(self.run_call(protocol, stage, initial, required)), 1)
+
+    def test_three_truncations_preserve_the_existing_total_limit_and_fail_closed(self):
+        for stage, initial in (("investigate", 2048), ("analyze", 3584), ("fused", 8192)):
+            caps = self.run_call("gemini", stage, initial, 40000)
+            self.assertEqual((len(caps), sum(caps)), (3, 7 * initial))
+            self.assertEqual(caps, sorted(caps))
+
+    def test_explicit_limits_and_repair_retain_the_original_backoff(self):
+        self.assertEqual(self.run_call("openai", None, 2048, 40000), [2048, 4096, 8192])
+        self.assertEqual(self.run_call("gemini", "repair", 4096, 40000), [4096, 8192, 16384])

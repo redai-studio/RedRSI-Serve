@@ -289,6 +289,8 @@ class ParallelNestedWorkflowRunner:
             params = inspect.signature(call).parameters
         except (TypeError, ValueError):
             params = None
+        if params and "frontload_reasoning" in params and stage in ("investigate", "analyze", "implement", "fused"):
+            options["frontload_reasoning"] = True
         if params is not None and not any(p.kind == p.VAR_KEYWORD for p in params.values()):
             options = {k: v for k, v in options.items() if k in params}
         try:
