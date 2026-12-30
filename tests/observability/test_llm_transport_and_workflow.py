@@ -26,7 +26,7 @@ def setUpModule():
     # Keep local provider settings out of the mocked wire contracts.
     _provider_settings.enter_context(patch("redrsi_serve.orchestration.llm_client.load_dotenv_if_present"))
     _provider_settings.enter_context(patch.dict(
-        os.environ, ORSI_LLM_CONCURRENCY="6", REDRSI_LLM_DISABLE_THINKING="1",
+        os.environ, ORSI_LLM_CONCURRENCY="6", REDRSI_LLM_DISABLE_THINKING="1", REDRSI_LLM_PROTOCOL="openai",
     ))
 
 
@@ -42,6 +42,13 @@ def reply(content='{"action":"abstain"}', reason="stop", **usage):
     return wire_response({
         "choices": [{"message": {"content": content}, "finish_reason": reason}], "usage": usage,
     })
+
+
+def gemini(answer='{"action":"abstain"}', reason="STOP", **counts):
+    parts = [{"text": "private reasoning", "thought": True},
+             {"text": answer[:8]}, {"text": answer[8:]}]
+    return wire_response({"candidates": [{"finishReason": reason, "content": {"parts": parts}}],
+                          "usageMetadata": counts})
 
 
 def fixture_client(**options):
@@ -193,3 +200,69 @@ class LLMAndAgentMetricsTests(_WorkflowCase):
         self.assertEqual(m["investigations"]["stop_insufficient_evidence"], 1)
         self.assertEqual(m["llm"]["logical_calls"], 3)
         self.assertNotIn("candidate_terminals", m)
+
+
+class NativeTransportTests(unittest.TestCase):
+    """Native and compatible transports carry the same prompts and decision schema."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"GEMINI_API_BASE": "http://localhost/genai/v1beta",
+                                     "GEMINI_API_KEY": "fixture", "GEMINI_MODEL": "demo",
+                                     "REDRSI_LLM_PROTOCOL": "gemini",
+                                     "OPENAI_BASE_URL": "http://localhost/v1", "OPENAI_API_KEY": "other",
+                                     "OPENAI_MODEL": "compatible"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_wire_contract_and_billed_thoughts(self):
+        reply = gemini(promptTokenCount=100, cachedContentTokenCount=80,
+                       candidatesTokenCount=10, thoughtsTokenCount=40, totalTokenCount=150)
+        with patch.object(_DIRECT_OPENER, "open", return_value=reply) as send:
+            client = OpenAICompatibleLLMClient()
+            obj, _, _ = client.chat_json_with_stats("system", "task", .2, max_tokens=150)
+        self.assertEqual(obj, {"action": "abstain"})
+        req = send.call_args.args[0]
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(req.full_url, "http://localhost/genai/v1beta/models/demo:generateContent")
+        self.assertEqual(req.get_header("X-goog-api-key"), "fixture")
+        self.assertNotIn("Authorization", dict(req.header_items()))
+        self.assertNotIn("fixture", str(req.data))
+        self.assertEqual(json.loads(req.data), {
+            "systemInstruction": {"parts": [{"text": "system"}]},
+            "contents": [{"role": "user", "parts": [{"text": "task"}]}],
+            "generationConfig": {"temperature": .2, "maxOutputTokens": 150,
+                                 "responseMimeType": "application/json"}})
+        m = client.last_call_metrics
+        self.assertEqual((m["input_tokens"], m["output_tokens"], m["reasoning_tokens"],
+                          m["cached_input_tokens"]), (100, 50, 40, 80))
+
+    def test_truncated_native_text_uses_the_shared_retry_and_does_not_invent_cache(self):
+        replies = [gemini('{"action":"wrong"}', "MAX_TOKENS", promptTokenCount=7, candidatesTokenCount=3),
+                   gemini(promptTokenCount=9, candidatesTokenCount=5)]
+        with patch.object(_DIRECT_OPENER, "open", side_effect=replies) as send:
+            client = OpenAICompatibleLLMClient()
+            result, _, _ = client.chat_json_with_stats("system", "task", max_tokens=80)
+        self.assertEqual(result, {"action": "abstain"})
+        m = client.last_call_metrics
+        self.assertEqual((m["input_tokens"], m["output_tokens"], m["truncated"]), (16, 8, 1))
+        self.assertNotIn("cached_input_tokens", m)
+        self.assertEqual([json.loads(c.args[0].data)["generationConfig"]["maxOutputTokens"]
+                          for c in send.call_args_list], [80, 160])
+
+    def test_native_http_error_never_retries_with_openai_fallbacks(self):
+        err = HTTPError("http://localhost", 400, "invalid", {}, io.BytesIO())
+        self.addCleanup(err.close)
+        with patch.object(_DIRECT_OPENER, "open", side_effect=err) as send:
+            with self.assertRaises(HTTPError):
+                OpenAICompatibleLLMClient().chat_json("system", "task")
+        self.assertEqual(send.call_count, 1)
+
+    def test_default_protocol_keeps_compatible_payload_even_with_native_profile_present(self):
+        del os.environ["REDRSI_LLM_PROTOCOL"]
+        reply = wire_response({"choices": [{"message": {"content": '{"action":"abstain"}'}}]})
+        with patch.object(_DIRECT_OPENER, "open", return_value=reply) as send:
+            self.assertEqual(OpenAICompatibleLLMClient().chat_json("system", "task"), {"action": "abstain"})
+        req = send.call_args.args[0]
+        self.assertEqual(req.full_url, "http://localhost/v1/chat/completions")
+        self.assertEqual(json.loads(req.data)["model"], "compatible")
+        self.assertNotIn("X-goog-api-key", dict(req.header_items()))

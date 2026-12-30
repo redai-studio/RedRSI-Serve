@@ -1,4 +1,4 @@
-"""Zero-Dependency OpenAI-Compatible Solver LLM Client and JSON Proposal Extractor."""
+"""Zero-dependency OpenAI-compatible and Gemini transports for one solver protocol."""
 
 from __future__ import annotations
 
@@ -99,6 +99,46 @@ def _count_usage(stats: Counter, usage: Any) -> None:
         stats["cost_usd"] += cost
 
 
+def _gemini_request(base, key, payload):
+    system, user = payload["messages"]
+    body = {
+        "systemInstruction": {"parts": [{"text": system["content"]}]},
+        "contents": [{"role": "user", "parts": [{"text": user["content"]}]}],
+        "generationConfig": {"temperature": payload["temperature"], "maxOutputTokens": payload["max_tokens"],
+                             "responseMimeType": "application/json"},
+    }
+    model = urllib.parse.quote(payload["model"].removeprefix("models/"), safe="")
+    req = urllib.request.Request(f"{base}/models/{model}:generateContent", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    req.add_unredirected_header("x-goog-api-key", key)
+    return req
+
+
+def _gemini_response(body):
+    """Normalize visible text and billed usage before the shared validation and accounting."""
+    candidate = (body.get("candidates") or [{}])[0]
+    finish = candidate.get("finishReason")
+    if finish not in ("STOP", "MAX_TOKENS"):
+        raise RuntimeError("Gemini did not return a completed candidate")
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str))
+    meta = body.get("usageMetadata") or {}
+    counts = {k: v for k, v in meta.items() if type(v) is int and v >= 0}
+    usage = {}
+    if "promptTokenCount" in counts:
+        usage["prompt_tokens"] = counts["promptTokenCount"]
+    if "cachedContentTokenCount" in counts:
+        usage["prompt_tokens_details"] = {"cached_tokens": counts["cachedContentTokenCount"]}
+    if "thoughtsTokenCount" in counts:
+        usage["completion_tokens_details"] = {"reasoning_tokens": counts["thoughtsTokenCount"]}
+    if "candidatesTokenCount" in counts:
+        usage["completion_tokens"] = counts["candidatesTokenCount"] + counts.get("thoughtsTokenCount", 0)
+    elif "prompt_tokens" in usage and counts.get("totalTokenCount", -1) >= usage["prompt_tokens"]:
+        usage["completion_tokens"] = counts["totalTokenCount"] - usage["prompt_tokens"]
+    return {"choices": [{"message": {"content": text}, "finish_reason": "length" if finish == "MAX_TOKENS" else "stop"}],
+            "usage": usage}
+
+
 class OpenAICompatibleLLMClient:
     """Zero-dependency OpenAI-compatible client with live server load & client speed telemetry."""
 
@@ -107,8 +147,23 @@ class OpenAICompatibleLLMClient:
         api_base: Optional[str] = None,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        *,
+        protocol: Optional[str] = None,
     ) -> None:
         load_dotenv_if_present()
+        self.protocol = (protocol or os.environ.get("REDRSI_LLM_PROTOCOL") or "openai").strip().lower()
+        if self.protocol not in ("openai", "gemini"):
+            raise ValueError("REDRSI_LLM_PROTOCOL must be openai or gemini")
+        if self.protocol == "gemini":
+            # Keep the native profile together; never fall back to an unrelated OpenAI key.
+            prefix = "GEMINI_" if os.environ.get("GEMINI_API_BASE") else "REDRSI_LLM_"
+            endpoint = os.environ.get(prefix + "API_BASE")
+            if not api_base or api_base == endpoint:
+                api_base = api_base or endpoint
+                api_key = api_key or os.environ.get(prefix + "API_KEY")
+                model = model or os.environ.get(prefix + "MODEL")
+            if not (api_base and api_key and model):
+                raise RuntimeError("Gemini requires an explicit API base, key and model")
         self.api_base = (
             api_base
             or (os.environ.get("REDRSI_LLM_API_BASE") or os.environ.get("OPENAI_BASE_URL") or os.environ.get("ORSI_LLM_API_BASE"))
@@ -231,8 +286,11 @@ class OpenAICompatibleLLMClient:
         last_error = ""
         call_id = uuid.uuid4().hex
         for retry in range(3):
-            req = urllib.request.Request(f"{self.api_base}/chat/completions", data=json.dumps(payload).encode(),
-                headers={"Content-Type":"application/json", "Authorization":f"Bearer {self.api_key}"})
+            if self.protocol == "gemini":
+                req = _gemini_request(self.api_base, self.api_key, payload)
+            else:
+                req = urllib.request.Request(f"{self.api_base}/chat/completions", data=json.dumps(payload).encode(),
+                    headers={"Content-Type":"application/json", "Authorization":f"Bearer {self.api_key}"})
             wait_start = time.monotonic()
             try:
                 with self._llm_sem:
@@ -254,7 +312,7 @@ class OpenAICompatibleLLMClient:
                             self._inflight -= 1
             except urllib.error.HTTPError as exc:
                 stats["http_errors"] += 1
-                if exc.code != 400:
+                if exc.code != 400 or self.protocol != "openai":
                     raise
                 details = exc.read().decode(errors="replace")
                 if "chat_template_kwargs" in payload:
@@ -270,6 +328,8 @@ class OpenAICompatibleLLMClient:
                 last_error = "Provider rejected an optional formatting/reasoning parameter"
                 continue
             stats["responses"] += 1
+            if self.protocol == "gemini":
+                body = _gemini_response(body)
             if isinstance(body, dict):
                 _count_usage(stats, body.get("usage"))
             choice = body["choices"][0]
@@ -355,6 +415,8 @@ class OpenAICompatibleLLMClient:
             "total_calls": calls,
             "avg_client_tok_s": avg_c,
         }
+        if self.protocol == "gemini":
+            return info
         try:
             raw = json.loads(opener.open(f"{root_url}/v1/loads", timeout=3.0).read().decode("utf-8", errors="ignore"))
             loads = raw.get("loads") or [{}]
