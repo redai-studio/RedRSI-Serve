@@ -391,7 +391,7 @@ class OpenAICompatibleLLMClient:
                     + "Return a complete, concrete JSON decision directly using the supplied schema (start with '{' and end with '}'); "
                     + "if evidence is insufficient, use the schema's supported investigation or abstention action."
                 )
-        raise ValueError(f"No complete grounded LLM response after bounded retries: {last_error}")
+        raise WorkflowResponseError(f"No complete grounded LLM response after bounded retries: {last_error}")
 
     def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.35, timeout: float = 150.0) -> Dict[str, Any]:
         obj, _, _ = self.chat_json_with_stats(system_prompt, user_prompt, temperature=temperature, timeout=timeout)
@@ -460,52 +460,95 @@ _PROPOSAL_SCHEMA_KEYS = frozenset({
 })
 
 
+class WorkflowResponseError(ValueError):
+    """A solver response cannot be interpreted as a complete workflow decision."""
+
+
+def _validate_workflow_fields(obj: Dict[str, Any]) -> None:
+    """Check protocol shape only. Engine-specific keys and values belong to preflight."""
+    if not isinstance(obj, dict):
+        raise WorkflowResponseError("Expected a workflow object")
+    for key in ("launch_overrides", "launch_updates", "env_overrides", "env_updates",
+                "prefill_launch_updates", "decode_launch_updates", "args", "implementation"):
+        if key in obj and not isinstance(obj[key], dict):
+            raise WorkflowResponseError(f"{key} must be an object")
+    for key in ("env_overrides", "env_updates"):
+        if any(isinstance(v, (dict, list)) for v in obj.get(key, {}).values()):
+            raise WorkflowResponseError(f"{key} values must be scalars or null")
+    if "implementation" in obj:
+        _validate_workflow_fields(obj["implementation"])
+    for key in ("action", "tool", "summary", "target_scope", "hypothesis", "eval_mode", "declared_eval_tier",
+                "file_path", "symbol_name", "search_code", "replace_code", "test_content", "unit_test_code"):
+        if key in obj and not isinstance(obj[key], str):
+            raise WorkflowResponseError(f"{key} must be a string")
+    for key in ("edits", "search_replace_blocks", "fleet_actions", "inspect_targets"):
+        items = obj.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise WorkflowResponseError(f"{key} must be an array of objects")
+        if key in ("edits", "search_replace_blocks"):
+            for index, item in enumerate(items):
+                paths = ("file", "file_path", "path")
+                code = ("search", "search_code", "replace", "replace_code")
+                if (any(not isinstance(item.get(k, ""), str) for k in paths + code + ("symbol", "symbol_name"))
+                        or not any(item.get(k, "").strip() for k in paths)
+                        or not any(item.get(k) for k in code)):
+                    raise WorkflowResponseError(f"{key}[{index}] requires a file and string edit fields")
+    ext = obj.get("cuda_extension")
+    if ext is not None:
+        if (not isinstance(ext, dict)
+                or any(not isinstance(ext.get(k, ""), str) for k in ("ext_name", "cuda_source", "cpp_source"))
+                or not any(ext.get(k, "").strip() for k in ("cuda_source", "cpp_source"))):
+            raise WorkflowResponseError("cuda_extension must be null or an object with source code")
+        flags = ext.get("extra_cuda_cflags", [])
+        if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+            raise WorkflowResponseError("cuda_extension.extra_cuda_cflags must be an array of strings")
+
+
 def _extract_json_dict(raw: str) -> Dict[str, Any]:
-    cleaned = raw
-    if "<think>" in cleaned and "</think>" not in cleaned:
-        raise ValueError("Unfinished reasoning segment; do not parse embedded example JSON")
-    if "</think>" in cleaned:
-        cleaned = cleaned.rsplit("</think>", 1)[-1]
-    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL).strip()
-
     decoder = json.JSONDecoder()
-    starts = [m.start() for m in re.finditer(r"\{", cleaned)]
     best_obj: Optional[Dict[str, Any]] = None
-    for st in starts:
-        try:
-            obj, _ = decoder.raw_decode(cleaned, st)
-            if isinstance(obj, dict) and (_PROPOSAL_SCHEMA_KEYS & set(obj.keys())):
-                best_obj = obj
-                if any(
-                    k in obj
-                    for k in (
-                        "action",
-                        "diagnosis",
-                        "fleet_actions",
-                        "search_replace_blocks",
-                        "launch_overrides",
-                        "env_overrides",
-                        "inspect_targets",
-                    )
-                ) or (
-                    "target_scope" in obj
-                    and (
-                        "edits" in obj
-                        or "launch_updates" in obj
-                        or "prefill_launch_updates" in obj
-                        or "decode_launch_updates" in obj
-                        or "cuda_extension" in obj
-                        or "file_path" in obj
-                        or "summary" in obj
-                    )
-                ):
-                    return obj
-        except json.JSONDecodeError:
+    end = 0
+    # Some providers omit the opening reasoning tag. Never split inside a JSON string.
+    last_think_end = raw.rfind("</think>")
+    # Consume each outer value in full, including arrays and unrelated examples.
+    # Restarting at an inner brace after a decode failure can turn a fragment into a candidate.
+    for token in re.finditer(r"<think>|<[｜|]DSML[｜|]|[\[{]", raw):
+        if token.start() < end:
             continue
-    if best_obj is not None:
-        return best_obj
+        if token.group() == "<think>":
+            close = raw.find("</think>", token.end())
+            if close < 0:
+                raise WorkflowResponseError("Unfinished reasoning segment; do not parse embedded example JSON")
+            end = close + len("</think>")
+            continue
+        if token.group().startswith("<"):
+            best_obj = _extract_dsml(raw[token.start():])
+            break
+        try:
+            obj, end = decoder.raw_decode(raw, token.start())
+        except json.JSONDecodeError as exc:
+            # Allow prose labels like [final] only if they cannot contain a nested value.
+            label = re.match(r'\[[^\[\]{}"]*\]|\{[^\[\]{}"]*\}', raw[token.start():])
+            if label:
+                end = token.start() + label.end()
+                continue
+            raise WorkflowResponseError("Malformed or incomplete workflow JSON") from exc
+        if end <= last_think_end or not isinstance(obj, dict) or not _PROPOSAL_SCHEMA_KEYS.intersection(obj):
+            continue
+        best_obj = obj
+        if ({"action", "diagnosis", "fleet_actions", "search_replace_blocks", "launch_overrides",
+             "env_overrides", "inspect_targets"}.intersection(obj)
+                or ("target_scope" in obj and {"edits", "launch_updates", "prefill_launch_updates",
+                    "decode_launch_updates", "cuda_extension", "file_path", "summary"}.intersection(obj))):
+            break
+    if best_obj is None:
+        raise WorkflowResponseError("LLM output did not contain a valid workflow JSON object")
+    _validate_workflow_fields(best_obj)
+    return best_obj
 
-    # Fallback: parse native DeepSeek `<｜DSML｜invoke name="...">` tool-call markup if emitted
+
+def _extract_dsml(cleaned: str) -> Dict[str, Any]:
+    # Native DeepSeek markup can contain workflow-shaped JSON inside tool arguments.
     inv_m = re.search(r"<[｜|]DSML[｜|]\s*invoke\s+name=\"([^\"]+)\"[^>]*>(.*?)</[｜|]DSML[｜|]\s*invoke>", cleaned, flags=re.DOTALL)
     if inv_m:
         inv_name = inv_m.group(1).strip()
@@ -523,11 +566,11 @@ def _extract_json_dict(raw: str) -> Dict[str, Any]:
                 params[pk] = pv
         if inv_name == "tool":
             t_name = str(params.pop("tool", "") or params.pop("name", ""))
-            t_args = params.get("args") if isinstance(params.get("args"), dict) else params
+            t_args = params.get("args", params)
             return {"action": "tool", "tool": t_name, "args": t_args}
         if inv_name in ("propose_candidate", "insufficient_evidence", "extend_budget"):
             return {"action": inv_name, **params}
         return {"action": "tool", "tool": inv_name, "args": params}
 
-    raise ValueError(f"LLM output did not contain valid workflow JSON object: {cleaned[:240]!r}")
+    raise WorkflowResponseError("Malformed or incomplete DSML invocation")
 

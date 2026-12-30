@@ -16,7 +16,9 @@ from urllib.error import HTTPError
 from redrsi_serve.direct_goal import DirectGoalRunner
 from redrsi_serve.investigator import InvestigationBudget, NativeReActInvestigator, TaskNotesManager
 from redrsi_serve.operator_probe import queued_probe_callback
-from redrsi_serve.orchestration.llm_client import OpenAICompatibleLLMClient, _DIRECT_OPENER
+from redrsi_serve.orchestration.llm_client import (
+    OpenAICompatibleLLMClient, _DIRECT_OPENER, _extract_json_dict,
+)
 from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from tests._support import make_board
 
@@ -343,3 +345,113 @@ class WorkflowFutureTimeoutTests(_WorkflowCase):
             self.run_round()
         self.assertTrue(self.future.cancelled())
         self.assert_terminal("interrupted")
+
+
+class WorkflowResponseTests(unittest.TestCase):
+    """Only a complete outer response may produce a workflow decision."""
+
+    def setUp(self):
+        root = Path(__file__).resolve().parents[2]
+        self.team = Mock()
+        self.runner = ParallelNestedWorkflowRunner(
+            agent_id="coordinator", role="global_coordinator", mission="", llm=None,
+            scheduler=SimpleNamespace(engine=SimpleNamespace(env_overrides={})),
+            board=SimpleNamespace(current_launch={}), team_mgr=self.team,
+            engine_dir=root, repo_root=root, task_notes=None,
+        )
+
+    def test_both_wire_formats_preserve_the_same_valid_and_invalid_decisions(self):
+        decision = {"summary": "probe", "target_scope": "scheduler", "launch_overrides": {"max_prefill_tokens": 4096}}
+        good = json.dumps(decision)
+        for protocol in ("openai", "gemini"):
+            client = OpenAICompatibleLLMClient("http://localhost/base", "fixture", "model", protocol=protocol)
+            for body in (good, '{"implementation":' + good, json.dumps(dict(decision, launch_overrides=[1]))):
+                def response(*_, **kw):
+                    wire = ({"choices": [{"message": {"content": body}, "finish_reason": "stop"}]}
+                            if protocol == "openai" else
+                            {"candidates": [{"content": {"parts": [{"text": body}]}, "finishReason": "STOP"}]})
+                    return wire_response(wire)
+
+                with self.subTest(protocol=protocol, body=body), patch.object(_DIRECT_OPENER, "open", response):
+                    if body == good:
+                        parsed = client.chat_json("system", "task")
+                        req, _ = self.runner._parse_proposal_to_patch_request(parsed)
+                        self.assertEqual(req.launch_updates, decision["launch_overrides"])
+                    else:
+                        with self.assertRaises(ValueError):
+                            client.chat_json("system", "task")
+
+    def test_never_promote_a_nested_object(self):
+        inner = '{"launch_overrides":{"batch":128}}'
+        for raw in (
+            '{"action":"propose_candidate","implementation":' + inner,
+            'Answer: ```json\n{"summary":"tune","config":' + inner + '\n```',
+            '{"edits":[{"file_path":"x.py","search_code":"old","replace_code":"new"}]',
+            '{"summary":"literal </think>","config":' + inner,
+            '{"other":' + inner + '}',
+            '[' + inner + ']',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                _extract_json_dict(raw)
+
+    def test_outer_decision_survives_prose_and_source_literals(self):
+        decision = {"summary": "tune } \" {", "implementation": {"launch_overrides": {"batch": 128}}}
+        raw = '<think>{"action":"example"}</think>Note: {"unused":true}.\n```json\n'
+        self.assertEqual(_extract_json_dict(raw + json.dumps(decision) + '\n```'), decision)
+        edit = {"file": "x.py", "search": '<think>', "replace": '</think>'}
+        obj = {"search_replace_blocks": [edit]}
+        self.assertEqual(_extract_json_dict(json.dumps(obj)), obj)
+
+    def test_closing_only_reasoning_and_prose_labels(self):
+        raw = 'Example: {"action":"inspect"}</think>\n[final] {"action":"abstain"}'
+        self.assertEqual(_extract_json_dict(raw), {"action": "abstain"})
+
+    def test_dsml_arguments_are_not_decisions(self):
+        args = {"action": "example", "summary": "source"}
+        invocation = ('<｜DSML｜invoke name="tool"><｜DSML｜parameter name="tool">search_codebase'
+                      '</｜DSML｜parameter><｜DSML｜parameter name="args">' + json.dumps(args)
+                      + '</｜DSML｜parameter>')
+        self.assertEqual(_extract_json_dict(invocation + '</｜DSML｜invoke>'),
+                         {"action": "tool", "tool": "search_codebase", "args": args})
+        with self.assertRaises(ValueError):
+            _extract_json_dict(invocation)
+        with self.assertRaisesRegex(ValueError, "args"):
+            _extract_json_dict(invocation.replace(json.dumps(args), "[1]") + '</｜DSML｜invoke>')
+
+    def test_bad_fields_cannot_become_abstentions_or_partial_proposals(self):
+        for key, value in (
+            ("launch_overrides", [1]), ("launch_updates", []), ("env_overrides", ""),
+            ("env_updates", {"X": [1]}), ("env_updates", False), ("prefill_launch_updates", None), ("decode_launch_updates", 0),
+            ("edits", {}), ("search_replace_blocks", [{"file": "x.py", "search": "a", "replace": "b"}, 1]),
+            ("edits", [{}]), ("edits", [{"file": "x.py", "search": [], "replace": "x"}]),
+            ("cuda_extension", []), ("cuda_extension", {"cuda_source": "src", "extra_cuda_cflags": "-O2"}),
+            ("fleet_actions", [1]), ("inspect_targets", {}), ("action", []), ("args", []),
+        ):
+            obj = {"summary": "proposal", key: value}
+            with self.subTest(key=key, stage="response"), self.assertRaisesRegex(ValueError, key):
+                _extract_json_dict(json.dumps(obj))
+            with self.subTest(key=key, stage="implement"), self.assertRaisesRegex(ValueError, key):
+                self.runner._parse_proposal_to_patch_request(obj)
+        with self.assertRaisesRegex(ValueError, "launch_overrides"):
+            _extract_json_dict('{"action":"propose_candidate","implementation":{"launch_overrides":[1]}}')
+        with self.assertRaisesRegex(ValueError, "launch_updates"):
+            self.runner._parse_proposal_to_patch_request({
+                "fleet_actions": [{"op": "spawn", "role": "schedule"}],
+                "launch_overrides": {"batch": 4}, "launch_updates": [],
+            })
+        self.team.apply_coordinator_fleet_actions.assert_not_called()
+
+    def test_unknown_knobs_legacy_aliases_and_explicit_abstention_survive(self):
+        obj = {
+            "launch_updates": {"future_knob": {"action": "x", "batches": [1, 4]}},
+            "env_updates": {"CLEAR": None, "N": 2}, "prefill_launch_updates": {"x": False},
+            "decode_launch_updates": {"x": 0}, "cuda_extension": None,
+            "edits": [{"file_path": "x.py", "search_code": " a ", "replace_code": " b "}],
+        }
+        req, _ = self.runner._parse_proposal_to_patch_request(_extract_json_dict(json.dumps(obj)))
+        self.assertEqual(req.launch_updates, obj["launch_updates"])
+        self.assertEqual(req.env_updates, {"CLEAR": None, "N": "2"})
+        self.assertEqual(req.prefill_launch_updates, {"x": False})
+        self.assertEqual(req.decode_launch_updates, {"x": 0})
+        self.assertEqual(req.edits[0].replace_code, " b ")
+        self.assertEqual(_extract_json_dict('{"action":"abstain"}'), {"action": "abstain"})

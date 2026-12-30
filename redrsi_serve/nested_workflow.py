@@ -38,6 +38,7 @@ from redrsi_serve.investigator import (
     NativeReActInvestigator,
     TaskNotesManager,
 )
+from redrsi_serve.orchestration.llm_client import _validate_workflow_fields
 from redrsi_serve.orchestration.workflow_helpers import (
     ENGINE_SUBTRACKS,
     ThreadSafeTaskNotes,
@@ -176,10 +177,11 @@ class ParallelNestedWorkflowRunner:
         imp_out: Dict[str, Any],
     ) -> Tuple[PatchRequest, List[str]]:
         """Convert workflow `Implement` JSON (`launch_overrides` / `env_overrides` / `search_replace_blocks` / `edits`) into `PatchRequest`."""
+        _validate_workflow_fields(imp_out)
         fleet_notes: List[str] = []
         if self.role == "global_coordinator" and self.team_mgr is not None:
             raw_fa = imp_out.get("fleet_actions")
-            if isinstance(raw_fa, list) and raw_fa:
+            if raw_fa:
                 fleet_notes = self.team_mgr.apply_coordinator_fleet_actions(raw_fa)
 
         cur_launch = dict(self.board.current_launch or {})
@@ -188,32 +190,28 @@ class ParallelNestedWorkflowRunner:
         raw_lo = imp_out.get("launch_overrides") or imp_out.get("launch_updates") or {}
         launch_updates = {
             str(k): v
-            for k, v in (raw_lo.items() if isinstance(raw_lo, dict) else [])
+            for k, v in raw_lo.items()
             if not (str(k) in cur_launch and cur_launch.get(str(k)) == v)
         }
 
         raw_eo = imp_out.get("env_overrides") or imp_out.get("env_updates") or {}
         env_updates = {
             str(k): (None if v is None else str(v))
-            for k, v in (raw_eo.items() if isinstance(raw_eo, dict) else [])
+            for k, v in raw_eo.items()
             if not (str(k) in cur_env and cur_env.get(str(k)) == str(v))
         }
 
-        p_launch = imp_out.get("prefill_launch_updates") if isinstance(imp_out.get("prefill_launch_updates"), dict) else {}
-        d_launch = imp_out.get("decode_launch_updates") if isinstance(imp_out.get("decode_launch_updates"), dict) else {}
+        p_launch = imp_out.get("prefill_launch_updates", {})
+        d_launch = imp_out.get("decode_launch_updates", {})
 
         parsed_edits: List[FileEdit] = []
         raw_blocks = imp_out.get("search_replace_blocks") or imp_out.get("edits") or []
-        if isinstance(raw_blocks, list):
-            for blk in raw_blocks:
-                if not isinstance(blk, dict):
-                    continue
-                fp = str(blk.get("file") or blk.get("file_path") or blk.get("path") or "").strip()
-                sym = str(blk.get("symbol") or blk.get("symbol_name") or "").strip()
-                sc = str(blk.get("search") or blk.get("search_code") or "")
-                rc = str(blk.get("replace") or blk.get("replace_code") or "")
-                if fp and (sc or rc):
-                    parsed_edits.append(FileEdit(file_path=fp, symbol_name=sym, search_code=sc, replace_code=rc))
+        for blk in raw_blocks:
+            fp = (blk.get("file") or blk.get("file_path") or blk.get("path") or "").strip()
+            sym = (blk.get("symbol") or blk.get("symbol_name") or "").strip()
+            sc = blk.get("search") or blk.get("search_code") or ""
+            rc = blk.get("replace") or blk.get("replace_code") or ""
+            parsed_edits.append(FileEdit(file_path=fp, symbol_name=sym, search_code=sc, replace_code=rc))
 
         if not parsed_edits and str(imp_out.get("file_path") or "").strip():
             parsed_edits.append(
@@ -227,7 +225,7 @@ class ParallelNestedWorkflowRunner:
 
         cuda_ext_obj: Optional[CudaExtensionSpec] = None
         raw_ce = imp_out.get("cuda_extension")
-        if isinstance(raw_ce, dict) and (str(raw_ce.get("cuda_source") or "").strip() or str(raw_ce.get("cpp_source") or "").strip()):
+        if raw_ce is not None:
             cuda_ext_obj = CudaExtensionSpec(
                 ext_name=str(raw_ce.get("ext_name") or f"orsi_{self.role}_{uuid.uuid4().hex[:4]}").strip(),
                 cuda_source=str(raw_ce.get("cuda_source") or ""),
