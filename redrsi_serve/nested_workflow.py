@@ -658,7 +658,8 @@ class ParallelNestedWorkflowRunner:
                 out_dir=r_dir / "investigate",
             )
             self.board.observe_counts("investigations", completed=1, steps=inv_report["steps_used"],
-                                      wall_sec=inv_report["wall_sec"], **{"stop_" + inv_report["stop_reason"]: 1})
+                                      wall_sec=inv_report["wall_sec"], **{"stop_" + inv_report["stop_reason"]: 1},
+                                      **{k: v for k, v in inv_report["usage"].items() if v is not None})
             self.board.observe_counts("investigation_tools", **inv_report["tool_metrics"])
             if stop_ev.is_set():
                 return

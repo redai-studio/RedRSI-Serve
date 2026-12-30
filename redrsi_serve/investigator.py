@@ -42,6 +42,7 @@ EXTENSION_INCREMENT_SEC = 45.0
 HARD_CAP_STEPS = 15
 HARD_CAP_SEC = 180.0
 MAX_ZERO_INFO_STREAK = 2
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_eligible_tokens", "cached_input_tokens")
 
 
 @dataclasses.dataclass
@@ -367,7 +368,7 @@ class NativeReActInvestigator:
         zero_info_streak = 0
         new_info_since_ext = 0
         steps_trace: List[Dict[str, Any]] = []
-        usage_total = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
+        usage_total: Dict[str, Optional[int]] = dict.fromkeys(_USAGE_FIELDS)
         stop_reason = "completed"
         final_decision: Optional[Dict[str, Any]] = None
 
@@ -403,7 +404,9 @@ class NativeReActInvestigator:
             )
             reply, usage = self.step_runner_fn(f"investigate_s{step_idx:02d}", prompt, step_ctx, out_dir)
             for uk in usage_total:
-                usage_total[uk] += int((usage or {}).get(uk, 0) or 0)
+                value = (usage or {}).get(uk)
+                if value is not None:
+                    usage_total[uk] = (usage_total[uk] or 0) + int(value)
 
             action = str((reply or {}).get("action") or "").strip().lower()
             if action in ("propose_candidate", "insufficient_evidence"):
@@ -549,7 +552,7 @@ class ExternalCLIInvestigator:
                 "stop_reason": "cli_unavailable",
                 "steps_used": 0,
                 "wall_sec": 0.0,
-                "usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
+                "usage": dict.fromkeys(_USAGE_FIELDS),
                 "decision": {
                     "action": "insufficient_evidence",
                     "reason": f"External CLI {self.cli_binary!r} is not installed in PATH",
@@ -592,7 +595,7 @@ class ExternalCLIInvestigator:
                 "stop_reason": "cli_completed",
                 "steps_used": 1,
                 "wall_sec": wall_s,
-                "usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
+                "usage": dict.fromkeys(_USAGE_FIELDS),
                 "decision": parsed,
                 "steps_trace": [{"step": 1, "action": "external_cli", "cli": self.cli_binary, "rc": proc.returncode}],
             }
@@ -603,7 +606,7 @@ class ExternalCLIInvestigator:
                 "stop_reason": "time_budget_reached",
                 "steps_used": 1,
                 "wall_sec": round(time.monotonic() - t0, 3),
-                "usage": {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0},
+                "usage": dict.fromkeys(_USAGE_FIELDS),
                 "decision": {"action": "insufficient_evidence", "reason": f"{self.cli_binary} timed out at {timeout_s}s"},
                 "steps_trace": [],
             }

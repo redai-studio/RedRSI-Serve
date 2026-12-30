@@ -14,7 +14,9 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from redrsi_serve.direct_goal import DirectGoalRunner
-from redrsi_serve.investigator import InvestigationBudget, NativeReActInvestigator, TaskNotesManager
+from redrsi_serve.investigator import (
+    ExternalCLIInvestigator, InvestigationBudget, NativeReActInvestigator, TaskNotesManager,
+)
 from redrsi_serve.operator_probe import queued_probe_callback
 from redrsi_serve.orchestration.llm_client import (
     OpenAICompatibleLLMClient, ProviderResponseError, WorkflowResponseError,
@@ -541,3 +543,67 @@ class WorkflowErrorTests(unittest.TestCase):
         runner = SimpleNamespace(llm=SimpleNamespace(chat_json_with_stats=invoke), board=Mock(), agent_id="a")
         self.assertEqual(ParallelNestedWorkflowRunner._call_llm(runner, "s", "u")[0]["action"], "abstain")
         self.assertEqual(calls, [("s", "u", 0.3, 210.0)])
+
+
+class InvestigationUsageTests(_WorkflowCase):
+    """Investigation usage must distinguish missing evidence from a reported zero."""
+
+    def setUp(self):
+        super().setUp()
+        self.runner = self.make_runner(fixture_client(), SimpleNamespace(engine=SimpleNamespace()))
+
+    def investigate(self, *responses):
+        # Analyze and Implement usage must stay outside the investigation totals.
+        replies = [*responses, reply('{"summary":"later"}', prompt_tokens=70), reply(prompt_tokens=90)]
+        with patch.object(self.runner, "_get_or_refresh_digest", return_value={}), \
+                patch.object(_DIRECT_OPENER, "open", side_effect=replies) as send:
+            self.runner.run_one_workflow_round(threading.Event())
+        self.assertEqual(send.call_count, len(replies))
+        for call in send.call_args_list:
+            self.assertNotIn(b"cached_input_tokens", call.args[0].data)
+        metrics = self.metrics()
+        report = self.root / "nested_workflows/a/round_001/investigate/investigation_report.json"
+        return json.loads(report.read_text()), metrics
+
+    def test_source_investigation_sums_steps_and_billed_retries_once(self):
+        (self.root / "module.py").write_text("x = 1")
+        report, metrics = self.investigate(
+            reply("", "length", prompt_tokens=5, completion_tokens=1, prompt_cache_hit_tokens=2),
+            reply('{"action":"tool","tool":"read_file_range","args":{"path":"module.py"}}',
+                  prompt_tokens=10, completion_tokens=3, prompt_tokens_details={"cached_tokens": 6}),
+            reply('{"action":"insufficient_evidence"}', prompt_tokens=20, completion_tokens=4),
+        )
+        self.assertEqual(report["tool_metrics"]["source_calls"], 1)
+        self.assertEqual(report["steps_used"], 2)
+        self.assertEqual(metrics["llm"]["input_tokens"], 195)
+        stage = metrics["llm_stage:investigate"]
+        self.assertEqual((stage["cache_reported"], stage["cache_eligible_tokens"]), (2, 15))
+        for key, value in {"input_tokens": 35, "output_tokens": 8, "cache_eligible_tokens": 15, "cached_input_tokens": 8}.items():
+            self.assertEqual(report["usage"][key], value)
+            self.assertEqual(stage[key], value)
+            self.assertEqual(metrics["investigations"].get(key), value)
+
+    def test_missing_usage_stays_unknown_in_report_and_unobserved_on_board(self):
+        report, metrics = self.investigate(reply('{"action":"insufficient_evidence"}'))
+        for key in ("input_tokens", "output_tokens", "cache_eligible_tokens", "cached_input_tokens"):
+            self.assertIsNone(report["usage"][key])
+            self.assertNotIn(key, metrics["investigations"])
+
+    def test_reported_cache_miss_is_zero_even_if_output_is_unreported(self):
+        report, metrics = self.investigate(
+            reply('{"action":"insufficient_evidence"}', prompt_tokens=20, prompt_cache_hit_tokens=0),
+        )
+        self.assertEqual(report["usage"]["cached_input_tokens"], 0)
+        self.assertIsNone(report["usage"]["output_tokens"])
+        self.assertEqual(metrics["investigations"]["cached_input_tokens"], 0)
+        self.assertNotIn("output_tokens", metrics["investigations"])
+
+    def test_external_cli_without_usage_does_not_report_zeros(self):
+        external = ExternalCLIInvestigator("unit-fixture")
+        with patch.object(external, "is_available", return_value=False):
+            report = external.investigate(
+                round_num=1, toolbox=None, task_notes=None, context={},
+                budget=InvestigationBudget(), out_dir=self.root,
+            )
+        for key in ("input_tokens", "output_tokens", "cache_eligible_tokens", "cached_input_tokens"):
+            self.assertIsNone(report["usage"][key])
