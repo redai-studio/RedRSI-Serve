@@ -39,6 +39,10 @@ def _resolve_acl_verifier():
 # Central Accelerator Scheduler (CPU Precheck/Compile Pool -> FIFO ReadyQueue -> Single Lock)
 # ---------------------------------------------------------------------------
 
+class SubmissionError(RuntimeError):
+    """The queue could not admit a submission."""
+
+
 @dataclass(order=True)
 class _QueuedItem:
     priority: int
@@ -283,7 +287,7 @@ class CentralGPUScheduler:
         with self._seq_lock:
             consumers = self._consumers.get(fp)
             if consumers is not None and req.req_id in consumers:
-                view.set_exception(RuntimeError("Candidate already pending; wait for its GPU result"))
+                view.set_exception(SubmissionError("Candidate already pending; wait for its GPU result"))
                 return view
             self.board.observe_counts("scheduler", submissions=1)
             if self._stop_ev.is_set():
@@ -293,7 +297,7 @@ class CentralGPUScheduler:
             if consumers is None:
                 if len(self._pending_futures) >= self.max_pending_requests:
                     self.board.observe_candidate(req.req_id, "submission_failed")
-                    view.set_exception(RuntimeError("GPU queue capacity reached; wait for pending results before submitting more work"))
+                    view.set_exception(SubmissionError("GPU queue capacity reached; wait for pending results before submitting more work"))
                     return view
                 # Snapshot reads can finish out of order. Preserve FIFO for ready peers of equal cost.
                 self._seq += 1
@@ -386,9 +390,9 @@ class CentralGPUScheduler:
         with self._seq_lock:
             if self._stop_ev.is_set():future.cancel();return future
             if key in self._pending_futures:
-                future.set_exception(RuntimeError('Identical operator probe already pending'));return future
+                future.set_exception(SubmissionError('Identical operator probe already pending'));return future
             if len(self._pending_futures) >= self.max_pending_requests:
-                future.set_exception(RuntimeError('GPU queue capacity reached; wait for pending results'));return future
+                future.set_exception(SubmissionError('GPU queue capacity reached; wait for pending results'));return future
             self._pending_futures[key]=future;self._seq+=1
             item=_QueuedItem(0,self._seq,req,future,kind='operator_probe',probe_spec=spec)
         def release(_future):

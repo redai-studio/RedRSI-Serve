@@ -11,14 +11,17 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from redrsi_serve.direct_goal import DirectGoalRunner
 from redrsi_serve.investigator import InvestigationBudget, NativeReActInvestigator, TaskNotesManager
 from redrsi_serve.operator_probe import queued_probe_callback
 from redrsi_serve.orchestration.llm_client import (
-    OpenAICompatibleLLMClient, _DIRECT_OPENER, _extract_json_dict,
+    OpenAICompatibleLLMClient, ProviderResponseError, WorkflowResponseError,
+    _DIRECT_OPENER, _extract_json_dict,
 )
+from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+from redrsi_serve.orchestration.team import DeepSeekAgentWorker
 from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from tests._support import make_board
 
@@ -455,3 +458,86 @@ class WorkflowResponseTests(unittest.TestCase):
         self.assertEqual(req.decode_launch_updates, {"x": 0})
         self.assertEqual(req.edits[0].replace_code, " b ")
         self.assertEqual(_extract_json_dict('{"action":"abstain"}'), {"action": "abstain"})
+
+
+class WorkflowErrorTests(unittest.TestCase):
+    """A transport failure or busy scheduler is not a malformed solver decision."""
+
+    def check_round(self, error, kind):
+        worker = DeepSeekAgentWorker.__new__(DeepSeekAgentWorker)
+        worker.agent_id, worker.role = "a", "schedule"
+        worker.board, worker.workflow_runner = Mock(), Mock()
+        worker.board.should_stop.return_value = False, ""
+        worker.board.snapshot_for_agent.return_value = {}
+        worker._stop_ev = threading.Event()
+        worker.workflow_runner.run_one_workflow_round.side_effect = error
+        with patch.object(worker._stop_ev, "wait", lambda _: worker.stop()):
+            worker._loop()
+        feedback = worker.workflow_runner.last_feedback
+        self.assertEqual("Ensure valid JSON" in feedback, kind == "format")
+        self.assertNotIn("untrusted detail", feedback + str(worker.board.update_agent_status.call_args))
+        worker.board.observe_counts.assert_called_once_with("workflow_errors", **{kind: 1})
+
+    def test_server_and_network_errors_do_not_blame_solver(self):
+        for exc, kind in ((HTTPError("u", 429, "limit", {}, None), "rate_limit"),
+                          (HTTPError("u", 503, "down", {}, None), "provider"),
+                          (URLError("untrusted detail"), "network"),
+                          (TypeError("untrusted detail"), "internal"),
+                          (WorkflowResponseError("Malformed workflow"), "format")):
+            if isinstance(exc, HTTPError):
+                self.addCleanup(exc.close)
+            with self.subTest(kind=kind):
+                self.check_round(exc, kind)
+
+    def test_bad_http_200_envelope_is_not_bad_model_json(self):
+        for protocol, raw in (("openai", b'<html>gateway</html>'), ("openai", b'{"error":{}}'),
+                              ("openai", b'{"choices":[{}]}'), ("gemini", b'{"candidates":[]}')):
+            client = OpenAICompatibleLLMClient("http://localhost", "fixture", "m", protocol=protocol)
+            with self.subTest(raw=raw), patch.object(_DIRECT_OPENER, "open", return_value=io.BytesIO(raw)) as send:
+                with self.assertRaises(ProviderResponseError) as caught:
+                    client.chat_json("system", "user")
+                self.check_round(caught.exception, "provider")
+                self.assertEqual(send.call_count, 1)
+
+    def test_last_bad_request_after_truncated_answers_is_provider_error(self):
+        client = OpenAICompatibleLLMClient("http://localhost", "fixture", "m", protocol="openai")
+        truncated = b'{"choices":[{"finish_reason":"length","message":{"content":""}}]}'
+        last = HTTPError("u", 400, "invalid", {}, io.BytesIO(b"invalid parameter"))
+        self.addCleanup(last.close)
+        with patch.object(_DIRECT_OPENER, "open", side_effect=[io.BytesIO(truncated), io.BytesIO(truncated), last]):
+            with self.assertRaises(HTTPError):
+                client.chat_json("system", "user")
+
+    def test_scheduler_capacity_and_cancellation(self):
+        scheduler = CentralGPUScheduler(SimpleNamespace(), Mock())
+        self.addCleanup(scheduler.stop)
+        scheduler.max_pending_requests = 0
+        for exc in (scheduler.submit(SimpleNamespace(req_id="r")).exception(), concurrent.futures.CancelledError()):
+            with self.subTest(error=exc):
+                self.check_round(exc, "queue")
+
+    def test_model_timeout_and_measurement_timeout_are_distinct(self):
+        client = OpenAICompatibleLLMClient("http://localhost", "fixture", "m")
+        with patch.object(_DIRECT_OPENER, "open", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError) as caught:
+                client.chat_json("system", "user")
+        self.check_round(caught.exception, "network")
+        self.check_round(TimeoutError(), "timeout")
+
+    def test_internal_type_error_does_not_resend(self):
+        client = OpenAICompatibleLLMClient("http://localhost", "fixture", "m")
+        runner = SimpleNamespace(llm=client, board=Mock(), agent_id="a")
+        with patch.object(_DIRECT_OPENER, "open", side_effect=TypeError("implementation bug")) as send:
+            with self.assertRaisesRegex(TypeError, "implementation bug"):
+                ParallelNestedWorkflowRunner._call_llm(runner, "system", "user")
+        self.assertEqual(send.call_count, 1)
+
+    def test_legacy_signature_is_selected_before_call(self):
+        calls = []
+
+        def invoke(system, user, temperature, timeout):
+            calls.append((system, user, temperature, timeout))
+            return {"action": "abstain"}, 1, 2
+        runner = SimpleNamespace(llm=SimpleNamespace(chat_json_with_stats=invoke), board=Mock(), agent_id="a")
+        self.assertEqual(ParallelNestedWorkflowRunner._call_llm(runner, "s", "u")[0]["action"], "abstain")
+        self.assertEqual(calls, [("s", "u", 0.3, 210.0)])

@@ -8,6 +8,7 @@ backward compatibility.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import pathlib
 import re
@@ -279,19 +280,18 @@ class ParallelNestedWorkflowRunner:
         reasoning_effort: str = "medium",
     ) -> Tuple[Dict[str, Any], float, float]:
         start = time.monotonic()
+        call = self.llm.chat_json_with_stats
+        options = dict(temperature=temperature, timeout=timeout, max_tokens=max_tokens,
+                       reasoning_effort=reasoning_effort, agent_id=self.agent_id, board=self.board)
+        # Select legacy keyword support before issuing a potentially billable request.
         try:
-            return self.llm.chat_json_with_stats(
-                sys_p,
-                user_p,
-                temperature=temperature,
-                timeout=timeout,
-                max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort,
-                agent_id=self.agent_id,
-                board=self.board,
-            )
-        except TypeError:
-            return self.llm.chat_json_with_stats(sys_p, user_p, temperature=temperature, timeout=timeout)
+            params = inspect.signature(call).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None and not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            options = {k: v for k, v in options.items() if k in params}
+        try:
+            return call(sys_p, user_p, **options)
         finally:
             metrics = getattr(self.llm, "last_call_metrics", None)
             if isinstance(metrics, dict) and metrics:

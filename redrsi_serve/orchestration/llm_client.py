@@ -27,6 +27,14 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ENV_OPENER = urllib.request.build_opener()
 
 
+class ProviderResponseError(RuntimeError):
+    """The service did not deliver a usable response envelope."""
+
+
+class TransportTimeout(TimeoutError):
+    """A timeout while reading from the solver, distinct from a measurement timeout."""
+
+
 def load_dotenv_if_present(search_dirs: Optional[List[pathlib.Path]] = None) -> None:
     dirs = search_dirs or [pathlib.Path.cwd(), pathlib.Path(__file__).resolve().parents[2]]
     for d in dirs:
@@ -119,7 +127,7 @@ def _gemini_response(body):
     candidate = (body.get("candidates") or [{}])[0]
     finish = candidate.get("finishReason")
     if finish not in ("STOP", "MAX_TOKENS"):
-        raise RuntimeError("Gemini did not return a completed candidate")
+        raise ProviderResponseError("Gemini did not return a completed candidate")
     parts = (candidate.get("content") or {}).get("parts") or []
     text = "".join(p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str))
     meta = body.get("usageMetadata") or {}
@@ -310,9 +318,13 @@ class OpenAICompatibleLLMClient:
                         stats["wire_sec"] += wire_sec
                         with self._stats_lock:
                             self._inflight -= 1
+            except TimeoutError as exc:
+                raise TransportTimeout("Solver request timed out") from exc
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ProviderResponseError("Invalid solver response envelope") from exc
             except urllib.error.HTTPError as exc:
                 stats["http_errors"] += 1
-                if exc.code != 400 or self.protocol != "openai":
+                if exc.code != 400 or self.protocol != "openai" or retry == 2:
                     raise
                 details = exc.read().decode(errors="replace")
                 if "chat_template_kwargs" in payload:
@@ -325,15 +337,22 @@ class OpenAICompatibleLLMClient:
                 else:
                     raise
                 stats["parameter_fallbacks"] += 1
-                last_error = "Provider rejected an optional formatting/reasoning parameter"
                 continue
             stats["responses"] += 1
-            if self.protocol == "gemini":
-                body = _gemini_response(body)
-            if isinstance(body, dict):
+            try:
+                if self.protocol == "gemini":
+                    body = _gemini_response(body)
                 _count_usage(stats, body.get("usage"))
-            choice = body["choices"][0]
-            content = str((choice.get("message") or {}).get("content") or "")
+                choice = body["choices"][0]
+                content = choice["message"].get("content")
+            except (AttributeError, IndexError, KeyError, TypeError) as exc:
+                raise ProviderResponseError("Missing solver response envelope") from exc
+            if choice.get("finish_reason") == "content_filter":
+                raise ProviderResponseError("Provider filtered the response")
+            if not isinstance(content, str):
+                if choice.get("finish_reason") not in ("length", "max_tokens"):
+                    raise ProviderResponseError("Missing solver response text")
+                content = ""
             usage = body.get("usage") or {}
             completion = int(usage.get("completion_tokens") or 0)
             total_completion += completion

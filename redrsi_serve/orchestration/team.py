@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import pathlib
+import queue
 import threading
 import time
+import urllib.error
+from concurrent.futures import CancelledError
 from typing import Any, Dict, List, Optional
 
 from redrsi_serve.board import (
@@ -15,9 +18,11 @@ from redrsi_serve.board import (
     SharedOptimizationBoard,
     allowed_launch_keys_for_role,
 )
-from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
-from redrsi_serve.orchestration.llm_client import OpenAICompatibleLLMClient
-from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+from redrsi_serve.orchestration.llm_client import (
+    OpenAICompatibleLLMClient, ProviderResponseError, TransportTimeout, WorkflowResponseError,
+)
+from redrsi_serve.orchestration.scheduler import CentralGPUScheduler, SubmissionError
+from redrsi_serve.orchestration.workflow_helpers import ThreadSafeTaskNotes
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase
 
 
@@ -244,6 +249,20 @@ def build_system_prompt_for_role(
     )
 
 
+def _failure_kind(exc: Exception) -> str:
+    if isinstance(exc, WorkflowResponseError):
+        return "format"
+    if isinstance(exc, urllib.error.HTTPError):
+        return "rate_limit" if exc.code == 429 else "provider"
+    if isinstance(exc, ProviderResponseError):
+        return "provider"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError, TransportTimeout)):
+        return "network"
+    if isinstance(exc, (SubmissionError, CancelledError, queue.Full)):
+        return "queue"
+    return "timeout" if isinstance(exc, TimeoutError) else "internal"
+
+
 class DeepSeekAgentWorker:
     """Specialist worker executing the full nested 6-step RedRSI-Serve workflow in parallel."""
 
@@ -276,6 +295,7 @@ class DeepSeekAgentWorker:
         self.agent_mode = agent_mode
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         notes = task_notes or ThreadSafeTaskNotes(board.run_dir)
+        from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner
         self.workflow_runner = ParallelNestedWorkflowRunner(
             agent_id=self.agent_id,
             role=self.role,
@@ -331,8 +351,15 @@ class DeepSeekAgentWorker:
             except Exception as exc:
                 if self._stop_ev.is_set():
                     break
-                self.workflow_runner.last_feedback = f"Workflow round exception: {str(exc)[:220]}. Ensure valid JSON output."
-                self.board.update_agent_status(self.agent_id, self.role, "retrying", str(exc)[:100])
+                kind = _failure_kind(exc)
+                self.board.observe_counts("workflow_errors", **{kind: 1})
+                detail = f"{kind} ({type(exc).__name__})"
+                if isinstance(exc, urllib.error.HTTPError):
+                    detail = f"{kind} (HTTP {exc.code})"
+                if kind == "format":
+                    detail = f"{kind}: {str(exc)[:220]}. Ensure valid JSON output."
+                self.workflow_runner.last_feedback = f"Workflow round exception: {detail}"
+                self.board.update_agent_status(self.agent_id, self.role, "retrying", detail[:100])
                 self._stop_ev.wait(2.5)
 
 
