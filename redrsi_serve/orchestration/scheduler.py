@@ -263,7 +263,7 @@ class CentralGPUScheduler:
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
         fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
-        fp = req.normalized_fingerprint()
+        fp = req.execution_fingerprint()
         self.board.observe_counts("scheduler", submissions=1)
 
         # Only exceptional futures bypass record_attempt. Never acquire the

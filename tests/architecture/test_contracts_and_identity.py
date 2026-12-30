@@ -1,8 +1,11 @@
 """Immutable execution contracts and the scope of measurement evidence."""
 
+import tempfile
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields, replace
+from pathlib import Path
 
+from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.governance.contracts import (
     AttemptRecord, Candidate, CudaExtensionSpec, ExecutionIdentity, FileEdit,
     GateVerdict, MeasurementReceipt, PatchRequest, Snapshot,
@@ -78,3 +81,55 @@ class ImmutableContractsTests(unittest.TestCase):
                 evidence.metrics["eval_telemetry"]["by_stage"][0][1]["ok"] = False
         with self.assertRaises(ValueError):
             MeasurementReceipt({"latency_ms": 10}).to_attempt()
+
+
+def _measurement_board(case, parent, launch):
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    board = SharedOptimizationBoard(Path(tmp.name), "model", "cpu", 1)
+    board.set_baseline(parent, 100, 1000, {}, launch)
+    return board
+
+
+class CandidateIdentityTests(unittest.TestCase):
+    """Only identical executable proposals may suppress another measurement."""
+
+    def setUp(self):
+        self.board = _measurement_board(self, "parent", {})
+        self.req = PatchRequest("first", "a", "kernel", "layer", "idea")
+
+    def record(self, req):
+        return self.board.record_attempt(req, accepted=False, apply_mode="hot_code",
+                                         measurement_terminal="performance_rejected", after_ms=102)
+
+    def test_search_context_selects_a_different_occurrence(self):
+        edit = FileEdit("layer.py", "run", "return slow(x)", "return fast(x)")
+        first = replace(self.req, edits=[edit])
+        second = replace(first, edits=[replace(edit, search_code="return fallback(x)")])
+        self.record(first)
+        self.assertIsNone(self.board.check_duplicate(second))
+
+    def test_indentation_and_literal_spaces_are_executable(self):
+        first = replace(self.req, file_path="a.py", search_code="pass",
+                        replace_code="if ready:\n    step()\nfinish('x  y')")
+        self.record(first)
+        for code in ["if ready:\n    step()\n    finish('x  y')", "if ready:\n    step()\nfinish('x y')"]:
+            with self.subTest(code=code):
+                self.assertIsNone(self.board.check_duplicate(replace(first, replace_code=code)))
+
+    def test_native_sources_and_flags_are_not_interchangeable(self):
+        ext = CudaExtensionSpec("step", "#define SHIFT 1\nint y;", "int run();", ["-O2"])
+        self.record(replace(self.req, cuda_extension=ext))
+        for other in [replace(ext, cuda_source="#define SHIFT 1 int y;"),
+                      replace(ext, cpp_source="long run();"), replace(ext, extra_cuda_cflags=["-O3"]),
+                      replace(ext, ext_name="other")]:
+            with self.subTest(ext=other):
+                self.assertIsNone(self.board.check_duplicate(replace(self.req, cuda_extension=other)))
+
+    def test_same_edit_alias_and_different_proposer_share_the_result(self):
+        a = replace(self.req, file_path="a.py", search_code="x", replace_code="y",
+                    launch_updates={"a": 1, "b": 2})
+        b = replace(self.req, agent_id="b", req_id="second", hypothesis="new",
+                    edits=a.all_edits(), launch_updates={"b": 2, "a": 1})
+        self.record(a)
+        self.assertIsNotNone(self.board.check_duplicate(b))

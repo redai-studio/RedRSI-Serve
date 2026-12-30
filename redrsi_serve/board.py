@@ -403,7 +403,7 @@ class SharedOptimizationBoard:
                 self._persist_unlocked()
 
     def check_duplicate(self, req: PatchRequest) -> Optional[str]:
-        fp = req.normalized_fingerprint()
+        fp = req.execution_fingerprint()
         with self._lock:
             return self._seen_fingerprints.get(fp)
 
@@ -434,7 +434,7 @@ class SharedOptimizationBoard:
             elif after_ms and after_ms > 0 and before_ms > 0:
                 speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
 
-            fp = req.normalized_fingerprint()
+            fp = req.execution_fingerprint()
             tel_dict = dict(eval_telemetry or {})
             rec = AttemptRecord(
                 seq_id=self._seq,

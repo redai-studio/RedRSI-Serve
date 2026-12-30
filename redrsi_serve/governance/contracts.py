@@ -68,6 +68,7 @@ class PatchRequest:
         return []
 
     def normalized_fingerprint(self) -> str:
+        """Legacy similarity hint. Whitespace folding is unsafe for execution deduplication."""
         ed_list = [
             {
                 "f": e.file_path.strip().lstrip("/"),
@@ -91,6 +92,22 @@ class PatchRequest:
         }
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
+
+    def execution_fingerprint(self) -> str:
+        """Exact patch and validation inputs, independent of author, request ID and prose."""
+        payload = {
+            "edits": [asdict(edit) for edit in self.all_edits()],
+            "extension": asdict(self.cuda_extension) if self.cuda_extension is not None else None,
+            "launch": self.launch_updates,
+            "prefill": self.prefill_launch_updates,
+            "decode": self.decode_launch_updates,
+            "env": self.env_updates,
+            "role": self.role,
+            "unit_test": self.unit_test_code,
+            "declared_tier": self.declared_eval_tier,
+            "recapture": self.recapture_decode_graph,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass
