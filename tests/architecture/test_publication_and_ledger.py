@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -420,6 +421,16 @@ class PublicationRecoveryTests(_helpers.PublicationRecoveryTests):
         self.assertEqual(len(self.journal.read_text().splitlines()), 1)
         self.assert_published_once()
 
+    def test_torn_journal_tail_after_ack_recovers_from_the_outstanding_receipt(self):
+        result = self.publish()
+        original = self.board.board_file.read_bytes()
+        with patch.object(self.board, "_persist_unlocked", side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.scheduler._record_candidate_result(self.req, result, result["gpu_eval_sec"])
+        self.assertEqual(self.board.board_file.read_bytes(), original)
+        raw = self.journal.read_bytes()
+        self.journal.write_bytes(raw[:raw.index(b'"hypothesis"')])
+        self.assert_published_once()
+
     def test_board_already_durable_before_pending_cleanup(self):
         result = self.publish()
         self.board.best_probe_ms = result["probe_ms"]
@@ -464,3 +475,91 @@ class PublicationRecoveryTests(_helpers.PublicationRecoveryTests):
         self.assertFalse(rec.accepted)
         self.assert_old()
         self.assertEqual(len(self.restart().rejected_ledger), 1)
+
+
+class FullLedgerTests(unittest.TestCase):
+    """The persisted display window must not truncate the decision history."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.board = self.create()
+        self.board.set_baseline("parent", 100, 1000, {}, {})
+        self.journal = self.root / "attempts.jsonl"
+
+    def create(self):
+        return SharedOptimizationBoard(self.root, "model", "cpu", 1, max_consecutive_no_gain=0)
+
+    def resume(self):
+        board = self.create()
+        self.assertTrue(board.restore_from_existing())
+        return board
+
+    def req(self, i):
+        return PatchRequest(str(i), "a", "schedule", "slot", "test", launch_updates={"value": i})
+
+    def reject(self, i, mode="precheck_reject", reason="no gain"):
+        return self.board.record_attempt(self.req(i), accepted=False, apply_mode=mode, reject_reason=reason)
+
+    def test_restores_full_history_but_only_renders_last_30(self):
+        for i in range(40):
+            self.reject(i)
+        b = self.resume()
+        self.assertEqual(b.rejected_ledger, self.board.rejected_ledger)
+        self.assertEqual(len(b.full_dict()["rejected_recent"]), 30)
+        self.assertIsNotNone(b.check_duplicate(replace(self.req(0), req_id="retry")))
+        self.assertEqual(b.agent_live["a"]["submissions"], 40)
+        self.assertEqual(b.record_attempt(self.req(40), accepted=False, apply_mode="precheck_reject").seq_id, 41)
+
+    def test_transient_classification_matches_live_board(self):
+        for i, reason in enumerate(("unrecognized arguments: ----", "Connection refused", "timed out",
+                                    "Cold-restart rate gate", "Scheduler error:", "System stopped:")):
+            self.reject(i, reason=reason)
+        self.reject(6, "compile_reject", "test timed out")
+        self.reject(7, "runtime_error", "Connection refused")
+        b = self.resume()
+        for i in range(8):
+            with self.subTest(i=i):
+                self.assertEqual(b.check_duplicate(self.req(i)), self.board.check_duplicate(self.req(i)))
+        self.assertEqual(b.consecutive_gpu_no_gain, 2)
+
+    def test_repeated_terminal_is_idempotent_after_restart_with_and_without_an_attempt(self):
+        self.board.observe_candidate("detached", "interrupted")
+        self.reject(1)
+        b = self.resume()
+        b.observe_candidate("1", "runtime_failed")
+        b.observe_candidate("detached", "submission_failed")
+        self.assertEqual(b._observations["candidate_terminals"], {"interrupted": 1, "precheck_rejected": 1})
+
+    def test_durable_attempt_after_last_snapshot_is_folded_exactly_once(self):
+        self.reject(0)
+        with patch.object(self.board, "_persist_unlocked", side_effect=OSError("interrupted snapshot")):
+            with self.assertRaises(OSError):
+                self.reject(1, "compile_reject")
+        for _ in range(2):
+            b = self.resume()
+            self.assertEqual(b.rejected_ledger, self.board.rejected_ledger)
+            self.assertEqual(b.agent_live["a"]["submissions"], 2)
+            self.assertEqual(b.consecutive_gpu_no_gain, 1)
+            self.assertEqual(b._observations["candidate_terminals"], {"precheck_rejected": 1, "compile_failed": 1})
+
+    def test_unknown_torn_row_is_not_discarded(self):
+        self.reject(0)
+        with self.journal.open("ab") as f:
+            f.write(b'{"attempt": {"seq_id": 2, "req_id": "unrelated"')
+        before = self.journal.read_bytes()
+        with self.assertRaises(ValueError):
+            self.resume()
+        self.assertEqual(self.journal.read_bytes(), before)
+
+    def test_conflicting_sequence_fails_closed_without_overwriting_history(self):
+        self.reject(1)
+        row = json.loads(self.journal.read_text())
+        row["attempt"]["req_id"] = "other"
+        with self.journal.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+        before = self.board.board_file.read_bytes()
+        with self.assertRaisesRegex(ValueError, "sequence"):
+            self.resume()
+        self.assertEqual(before, self.board.board_file.read_bytes())

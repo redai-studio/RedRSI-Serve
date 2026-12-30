@@ -96,6 +96,8 @@ Preparation failures and rejected measurements roll back automatically. A runtim
 
 For a managed Git checkout the scheduler journals a single publication intent before staging. A unique commit trailer binds a child to its parent. A hot publication additionally requires a durable worker acknowledgement. On restart, the board replays a confirmed receipt once, or rolls back only the owned files and unacknowledged commit. An unrelated HEAD stops recovery. The intent is removed after the board snapshot is replaced.
 
+The board rebuilds its decision index from `attempts.jsonl` and applies only the tail newer than the last durable snapshot to aggregate counters. The 30 most recent rejections are a display window. Terminal IDs without a physical attempt are retained in the snapshot so cancellation and shared receipts remain idempotent after a restart.
+
 ## Measurement evidence
 
 The scheduler owns submissions and diagnostic probes. The runtime labels the actual exit from verification. The board persists aggregate counters in `shared_board.json` under `micro_metrics`, outside agent snapshots, evolution inputs and stopping rules.

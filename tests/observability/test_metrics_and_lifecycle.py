@@ -61,7 +61,8 @@ class MeasurementLifecycleTests(_MeasurementCase):
             self.board.record_attempt(request(str(i)), accepted=False, apply_mode="precheck_reject")
         resumed = SharedOptimizationBoard(self.root, "model", "cpu", 1)
         self.assertTrue(resumed.restore_from_existing())
-        self.assertEqual(resumed.full_dict()["rejected_count"], 30)
+        self.assertEqual(resumed.full_dict()["rejected_count"], 32)
+        self.assertEqual(len(resumed.full_dict()["rejected_recent"]), 30)
         self.assertEqual(self.metrics()["candidate_terminals"], {"precheck_rejected": 32})
 
     def test_cancelled_and_compiler_exception_never_become_gate_rejects(self):

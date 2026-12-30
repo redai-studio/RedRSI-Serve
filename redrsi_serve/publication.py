@@ -8,7 +8,7 @@ import re
 import secrets
 import subprocess
 
-from redrsi_serve.governance.contracts import AttemptRecord, Candidate
+from redrsi_serve.governance.contracts import Candidate
 
 
 def _git(root, *args):
@@ -90,10 +90,12 @@ class Publication:
                 and rec.fingerprint == self.data["fingerprint"])
 
 
-def recover_publication(board):
+def recover_publication(board, incomplete=b""):
     """Run under the Board lock before the engine can start from the worktree."""
     path = board.run_dir / "pending_publication.json"
     if not path.is_file():
+        if incomplete:
+            raise ValueError("Incomplete attempt journal without a recoverable receipt")
         return
     data = json.loads(path.read_text(encoding="utf-8"))
     pending = Publication(board, data)
@@ -103,6 +105,8 @@ def recover_publication(board):
     if not board.current_commit or not any(sha.startswith(board.current_commit) for sha in (parent, pending.head)):
         raise RuntimeError("Publication parent and HEAD disagree with Board")
     if not data.get("confirmed_head") and (data["needs_ack"] or not moved):
+        if incomplete:
+            raise ValueError("Incomplete journal without confirmed publication")
         if not parent.startswith(board.current_commit):
             raise RuntimeError("Unconfirmed publication HEAD already recorded by Board")
         originals = {}
@@ -124,17 +128,19 @@ def recover_publication(board):
     board._publication = pending
     board.best_probe_ms = result.pop("probe_ms")
     if board.accepted_ledger and pending.matches(board.accepted_ledger[-1]):
+        if incomplete:
+            raise ValueError("Incomplete journal after an already recorded publication")
         board.current_launch = dict(result["updated_launch"])
         return
     if not parent.startswith(board.current_commit):
         raise RuntimeError("Publication receipt has no matching Board parent")
-    # The journal may have landed just before the atomic Board replacement.
-    journal = board.run_dir / "attempts.jsonl"
-    if journal.is_file():
-        with journal.open(encoding="utf-8") as rows:
-            for row in rows:
-                rec = AttemptRecord(**json.loads(row)["attempt"])
-                if pending.matches(rec):
-                    board._apply_attempt_unlocked(rec, result["updated_launch"], "accepted")
-                    return
+    if incomplete:
+        # Only replace an unterminated append belonging to this exact pending receipt.
+        fields = {"seq_id": board._seq + 1, "req_id": data["request"]["req_id"]}
+        prefix = json.dumps({"attempt": fields}, ensure_ascii=False)[:-2].encode()
+        if not (incomplete.startswith(prefix) or prefix.startswith(incomplete)):
+            raise ValueError("Unrelated incomplete attempt journal")
+        with (board.run_dir / "attempts.jsonl").open("r+b") as journal:
+            journal.seek(-len(incomplete), os.SEEK_END)
+            journal.truncate()
     board.record_attempt(Candidate(data["request"]).to_request(), _fingerprint=data["fingerprint"], **result)
