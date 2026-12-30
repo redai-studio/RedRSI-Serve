@@ -261,7 +261,7 @@ class EngineLifecycleMixin:
     def ensure_accepted_service(self):
         """Recover before diagnostics, including the frozen numerical gate."""
         if self._server_dirty:
-            self.start_or_restart_server()
+            self.slot.recover()
             ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
             if not ok:
                 self._server_dirty = True
@@ -315,6 +315,7 @@ class EngineLifecycleMixin:
             raise
 
     def _verify_vllm_workers(self):
+        self.slot.invalidate()
         response=self._vllm_control('ping')
         workers=response.get('results') or []
         tp=int(self.launch_cfg.get('tensor_parallel_size') or 1)
@@ -334,6 +335,7 @@ class EngineLifecycleMixin:
             w.get('ok') and w.get('run_dir')==str(self.run_dir) and w.get('generation')==self._generation_id for w in workers):
             raise RuntimeError(f'Incomplete vLLM worker identity or generation mismatch: {len(identities)} distinct ranks, expected {sorted(expected_set)}')
         (self.run_dir/'worker_identity.json').write_text(json.dumps(workers,indent=2))
+        self.slot.observe_vllm(workers)
         return workers
 
     @staticmethod
@@ -640,6 +642,7 @@ class EngineLifecycleMixin:
             ok_caps, caps = self._send_hook_cmd({'action':'ping'}, timeout=15)
             if not ok_caps:
                 raise RuntimeError('Capacity prewarm lost worker identity')
+            self.slot.invalidate()  # The boot envelope is not the restored scheduling budget.
             command={'action':'hot_sched', 'prefill_updates' if self.decode_host else 'updates':original_prefill}
             ok, detail=self._send_hook_cmd(command,timeout=15)
             if not ok:
@@ -834,6 +837,7 @@ class EngineLifecycleMixin:
                         ok, info = self._send_hook_cmd({"action": "ping"}, timeout=5.0)
                         self._hook_supported = bool(ok and info.get("hook_active") and info.get("run_dir") == str(self.run_dir))
                         self._hook_supported = self._hook_supported and info.get('generation')==self._generation_id
+                        self.slot.observe_sglang(self._hook_supported, info)
                         if not self._hook_supported:
                             raise RuntimeError("Health response did not identify this run's resident workers")
                     elif self._vllm_control_enabled:
@@ -992,7 +996,8 @@ class EngineLifecycleMixin:
                 if getattr(self, "disable_hot_runtime", False):
                     self._hook_supported = False
                 else:
-                    ok_h, _ = self._send_hook_cmd({"action": "ping"}, timeout=8.0)
+                    ok_h, ping = self._send_hook_cmd({"action": "ping"}, timeout=8.0)
+                    self.slot.observe_sglang(ok_h, ping)
                     self._hook_supported = bool(ok_h)
                     if not ok_h:
                         raise RuntimeError('Router readiness requires both owned worker groups')
@@ -1007,6 +1012,7 @@ class EngineLifecycleMixin:
 
     @timed_cleanup
     def stop_server(self, *, keep_weight_cache: bool = False) -> None:
+        self.slot.invalidate()
         if not keep_weight_cache:
             self._stop_weight_cache_daemon()
         # Snapshot descendants before signaling their parents; worker process

@@ -26,6 +26,7 @@ redrsi_serve/
 │   ├── hardware.py                 # GPU/NPU/ROCm discovery, serving Python resolution, HTTP/network helpers
 │   ├── workspace.py                # `EngineWorkspaceMixin`: isolated git worktrees, peer SSH sync, CPU compile
 │   ├── lifecycle.py                # `EngineLifecycleMixin`: worker launch/stop, IPC resident weight-cache daemon
+│   ├── slot.py                     # EngineSlot protocol and native resident engine transitions
 │   ├── evaluation.py               # `EngineEvaluationMixin`: two-level golden lossless gate (Δp) & speed sweeps
 │   ├── hotswap.py                  # `EngineHotSwapMixin`: Tier-1/2/3 hot-swap routing & git commit/revert
 │   └── profiling.py                # `EngineProfilingMixin`: stage waterfall & hardware hotspot trace attribution
@@ -57,6 +58,18 @@ redrsi_serve/
 A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The existing scheduler continues to deduplicate with `PatchRequest.normalized_fingerprint()`.
 
 An `ExecutionIdentity` names the exact deployment, workload, reference and device binding. It excludes queue position, proposer and promotion threshold. A `MeasurementReceipt` carries measured values. A `GateVerdict` describes eligibility for publication. Converting an existing `AttemptRecord` preserves its historical publication fields separately, including absent measurements. A new receipt alone cannot reconstruct a publication record.
+
+## Resident engine state
+
+Each `ResidentSGLangEngine` owns one `slot`. The `EngineSlot` protocol exposes `inspect / plan / apply / verify / commit / rollback / recover`. The resident adapter reuses the SGLang and vLLM control channels. Another adapter, including RSInfer, can implement the protocol without adding an engine to the scheduler. Only the original Red execution path is active.
+
+| Identity | Evidence and limit |
+| --- | --- |
+| Hot compatibility | Model, backend, device binding, topology, environment overrides and cold settings. Only the SGLang hot keys can be omitted. The existing classifier and native capacity checks still determine the transition. |
+| Exact deployment | Materialized source ID, all launch and stage settings, environment and binding. Without a supplied source ID, inspection uses the clean Git tree and reports an unknown ID for an uncommitted workspace. |
+| Observed runtime | Current generation, run directory, live process and acknowledged worker evidence. SGLang supplies rank-zero observations per stage. vLLM verifies every expected worker and rank. Stopped, dirty, cold-only and unverified instances have no confirmed runtime ID. |
+
+`inspect()` reads the last native observation without a new worker request. Explicit `verify()` refreshes the handshake independently of numerical acceptance. Startup and accepted-state refresh reuse their existing replies. Native commit and rollback affect resident state only. Recovery before an operator probe retains its separate numerical check.
 
 ## Measurement evidence
 

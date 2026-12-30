@@ -246,6 +246,7 @@ class EngineHotSwapMixin:
         if not self._hook_supported:
             return
         ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
+        self.slot.observe_sglang(ok, info)
         if ok:
             self.accepted_runtime_launch = info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch") or {}}
             self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
@@ -326,28 +327,10 @@ class EngineHotSwapMixin:
         committed_candidate = ''
         hot_commit_attempted = False
 
-        hot_capable_keys = HOT_SCHED_KEYS | HOT_GRAPH_SCHED_KEYS
-        all_launch_keys = (
-            set(req.launch_updates or {})
-            | set(getattr(req, "prefill_launch_updates", None) or {})
-            | set(getattr(req, "decode_launch_updates", None) or {})
-        )
-        env_upd = dict(getattr(req, "env_updates", None) or {})
-        needs_structural_restart = self.requires_structural_reload(req, candidate_sources=sources_map)
-        needs_sched_graph_recapture = (
-            self._needs_decode_graph_recapture(req, candidate_sources=sources_map)
-            if not sources_map
-            else any(k in HOT_GRAPH_SCHED_KEYS for k in all_launch_keys)
-        )
-
-        if needs_structural_restart:
-            apply_mode = "structural_reload"
-        elif req.cuda_extension is not None:
-            apply_mode = "hot_cuda_cpp"
-        elif sources_map:
-            apply_mode = "hot_code"
-        else:
-            apply_mode = "hot_sched"
+        update = self.slot.plan(req, sources_map)
+        all_launch_keys = update.launch_keys
+        needs_structural_restart = update.restart
+        apply_mode = update.mode
 
         def _rollback_all(mark_server_dirty: bool = False, revert_hook: bool = True) -> None:
             self._eval_phase("rollback")
@@ -374,12 +357,7 @@ class EngineHotSwapMixin:
             self.env_overrides = dict(orig_env)
             self.prefill_overrides = dict(orig_p_over)
             self.decode_overrides = dict(orig_d_over)
-            if mark_server_dirty:
-                self._server_dirty = True
-            elif revert_hook and self._has_hot_code_channel():
-                ok_rev, _ = self._send_hook_cmd({"action": "revert"}, timeout=120.0)
-                if not ok_rev:
-                    self._server_dirty = True
+            self.slot.rollback(dirty=mark_server_dirty, revert_hook=revert_hook)
 
         prior_recovery_sec = 0.0
         try:
@@ -432,108 +410,25 @@ class EngineHotSwapMixin:
             if self._server_dirty and not needs_structural_restart:
                 rec_t0 = time.monotonic()
                 self._eval_phase("recover_accepted_service")
-                self.start_or_restart_server()
+                self.slot.recover()
                 prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
                 t0 = time.monotonic()  # Do not charge previous crash recovery onto current candidate!
 
-            for lk, lv in (req.launch_updates or {}).items():
-                if lv is None:
-                    self.launch_cfg.pop(lk, None)
-                else:
-                    self.launch_cfg[lk] = lv
-            for lk, lv in (getattr(req, "prefill_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.prefill_overrides.pop(lk, None)
-                else:
-                    self.prefill_overrides[lk] = lv
-            for lk, lv in (getattr(req, "decode_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.decode_overrides.pop(lk, None)
-                else:
-                    self.decode_overrides[lk] = lv
-            for ek, ev in env_upd.items():
-                if ev is None:
-                    self.env_overrides.pop(str(ek), None)
-                else:
-                    self.env_overrides[str(ek)] = str(ev)
-
-            self._eval_phase("cold_restart" if needs_structural_restart else "hot_apply")
-            graph_stages=[]
-            if needs_structural_restart:
-                self.start_or_restart_server()
-                rebound_syms: List[str] = []
-            else:
-                rebound_syms = []
-                p_upd = dict(getattr(req, "prefill_launch_updates", None) or {})
-                d_upd = dict(getattr(req, "decode_launch_updates", None) or {})
-                if req.launch_updates or p_upd or d_upd:
-                    ok_s, info_s = self._send_hook_cmd(
-                        {
-                            "action": "hot_sched",
-                            "updates": req.launch_updates or {},
-                            "prefill_updates": p_upd,
-                            "decode_updates": d_upd,
-                            "recapture_decode_graph": needs_sched_graph_recapture and not sources_map,
-                        },
-                        timeout=90.0,
-                    )
-                    if not ok_s:
-                        err_s = str(info_s.get("error") or "")
-                        if ("above boot-allocated symmetric multicast buffer" in err_s or "re-allocating symmetric" in err_s) and not self.weight_resident_only:
-                            apply_mode = "structural_reload"
-                            self._eval_phase("cold_restart")
-                            self.start_or_restart_server()
-                        else:
-                            _rollback_all(mark_server_dirty=True)
-                            return {
-                                "measurement_terminal": "apply_failed",
-                                "accepted": False,
-                                "apply_mode": apply_mode,
-                                "unit_test_passed": True,
-                                "byte_exact_passed": False,
-                                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                                "reject_reason": f"Hot sched update failed: {err_s}",
-                            }
-                if sources_map:
-                    modules_list = [
-                        {"module_name": self._file_to_module_name(rel_p), "new_source": new_src,
-                         "original_source": orig_files_bytes[(self.engine_dir / rel_p).resolve()].decode("utf-8")}
-                        for rel_p, new_src in sources_map.items()
-                    ]
-                    ok_c, info_c = self._send_hook_cmd(
-                        {
-                            "action": "hot_code",
-                            "modules": modules_list,
-                            "recapture_decode_graph": self._needs_decode_graph_recapture(req) or needs_sched_graph_recapture,
-                        },
-                        timeout=120.0,
-                    )
-                    if not ok_c:
-                        if info_c.get("needs_cold_restart") and info_c.get("server_untouched") and not self.weight_resident_only:
-                            needs_structural_restart = True
-                            apply_mode = "structural_reload"
-                            self._eval_phase("cold_restart")
-                            self.start_or_restart_server()
-                            rebound_syms = []
-                            graph_stages = []
-                        else:
-                            untouched = bool(info_c.get("server_untouched"))
-                            rec_req = bool(info_c.get("recovery_required", not untouched))
-                            _rollback_all(mark_server_dirty=rec_req, revert_hook=(not untouched and not rec_req))
-                            tb_hint = str(info_c.get("traceback") or "")[-300:].strip()
-                            return {
-                                "measurement_terminal": "apply_failed",
-                                "accepted": False,
-                                "apply_mode": apply_mode,
-                                "unit_test_passed": True,
-                                "byte_exact_passed": False,
-                                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                                "reject_reason": f"Hot code swap failed: {info_c.get('error')} {tb_hint}".strip(),
-                                "eval_telemetry": {"prior_recovery_sec": prior_recovery_sec, "server_untouched": untouched},
-                            }
-                    else:
-                        rebound_syms = list(info_c.get("rebound_symbols") or [])
-                        graph_stages = info_c.get('graph_stages_recaptured') or []
+            failure = self.slot.apply(update, orig_files_bytes)
+            needs_structural_restart = update.restart
+            apply_mode = update.mode
+            if failure:
+                _rollback_all(mark_server_dirty=failure.recovery_required, revert_hook=not failure.server_untouched)
+                result = {
+                    "measurement_terminal": "apply_failed", "accepted": False, "apply_mode": apply_mode,
+                    "unit_test_passed": True, "byte_exact_passed": False,
+                    "gpu_eval_sec": round(time.monotonic() - t0, 2), "reject_reason": failure.reason,
+                }
+                if failure.server_untouched is not None:
+                    result["eval_telemetry"] = {"prior_recovery_sec": prior_recovery_sec,
+                                                "server_untouched": failure.server_untouched}
+                return result
+            rebound_syms, graph_stages = update.rebound_symbols, update.graph_stages
 
             self._eval_phase("accuracy")
             # Step 3: Parallel fixed-reference accuracy gate.
@@ -755,9 +650,7 @@ class EngineHotSwapMixin:
                     committed_candidate = commit_sha
                 if not needs_structural_restart and self._has_hot_code_channel():
                     hot_commit_attempted = True
-                    ok_commit, info_commit = self._send_hook_cmd({"action": "commit"}, timeout=15.0)
-                    if not ok_commit:
-                        raise RuntimeError(f"Hot commit was not acknowledged: {info_commit}")
+                    self.slot.commit()
                 self._server_dirty = False
                 if probe_res["latency_ms"] > 0:
                     self.best_probe_ms = probe_res["latency_ms"]
@@ -796,6 +689,7 @@ class EngineHotSwapMixin:
             }
 
         except Exception as exc:
+            needs_structural_restart, apply_mode = update.restart, update.mode
             failed_phase = self._phase_name
             server_alive = False
             if not needs_structural_restart:
