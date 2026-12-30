@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import json
 import pathlib
 import re
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from redrsi_serve.board import (
     IMMUTABLE_LAUNCH_KEYS,
@@ -62,6 +63,19 @@ ROLE_DEFAULT_SUBTRACK: Dict[str, str] = {
     "kernel_norm": "kernel_epilogue_prologue_fusion",
     "global_coordinator": "comm_and_symmmem_fastpath",
 }
+
+
+def wait_for_submission(future: concurrent.futures.Future, stopping: Callable[[], bool], timeout: float = 5.0) -> Any:
+    """Wait for running work and return None only if stop cancels queued work."""
+    while True:
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            # A poll can time out just before completion. Only propagate the worker's own exception.
+            if future.done() and not future.cancelled() and future.exception() is exc:
+                raise
+            if stopping() and future.cancel():
+                return None
 
 
 class ThreadSafeTaskNotes:

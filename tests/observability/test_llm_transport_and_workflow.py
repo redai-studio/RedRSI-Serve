@@ -10,10 +10,12 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from redrsi_serve.direct_goal import DirectGoalRunner
 from redrsi_serve.investigator import InvestigationBudget, NativeReActInvestigator, TaskNotesManager
+from redrsi_serve.operator_probe import queued_probe_callback
 from redrsi_serve.orchestration.llm_client import OpenAICompatibleLLMClient, _DIRECT_OPENER
 from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from tests._support import make_board
@@ -266,3 +268,78 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(req.full_url, "http://localhost/v1/chat/completions")
         self.assertEqual(json.loads(req.data)["model"], "compatible")
         self.assertNotIn("X-goog-api-key", dict(req.header_items()))
+
+
+class WorkflowFutureTimeoutTests(_WorkflowCase):
+    """A worker timeout is a terminal error even when polling for a measurement."""
+
+    def setUp(self):
+        super().setUp()
+        self.future = concurrent.futures.Future()
+        self.submit = Mock(return_value=self.future)
+        self.stop = threading.Event()
+        scheduler = SimpleNamespace(engine=SimpleNamespace(), submit=self.submit)
+        self.runner = self.make_runner(None, scheduler)
+
+    def run_round(self):
+        proposal = {"action": "propose_candidate", "launch_overrides": {"max_running_requests": 12}}
+        with patch.object(self.runner, "_get_or_refresh_digest", return_value={}), \
+                patch.object(self.runner, "_call_llm", return_value=(proposal, 0, 0)), \
+                patch.object(self.runner, "_validate_candidate_on_cpu", return_value=(True, "")):
+            self.runner.run_one_workflow_round(self.stop)
+
+    def assert_terminal(self, outcome):
+        self.submit.assert_called_once()
+        self.assertFalse(self.board.in_flight_claims)
+        rounds = self.metrics()["agent_rounds"]
+        self.assertEqual((rounds["ended"], rounds[outcome]), (1, 1))
+
+    def assert_worker_timeout(self, run):
+        error = concurrent.futures.TimeoutError("measurement timed out")
+        self.future.set_exception(error)
+        result = self.future.result
+
+        def bounded_result(timeout):
+            # Fail fast if a completed exception is mistaken for a wait timeout.
+            if poll.call_count > 1:
+                self.fail("repolled a completed Future")
+            return result(timeout)
+
+        with patch.object(self.future, "result", side_effect=bounded_result) as poll:
+            with self.assertRaises(concurrent.futures.TimeoutError) as caught:
+                run()
+        self.assertIs(caught.exception, error)
+
+    def test_nested_worker_timeout_releases_claim(self):
+        self.assert_worker_timeout(self.run_round)
+        self.assert_terminal("error")
+
+    def test_direct_goal_worker_timeout(self):
+        llm = Mock()
+        llm.chat_json_with_stats.return_value = ({"action": "submit"}, 0, 0)
+        direct = DirectGoalRunner("a", llm, self.runner.scheduler, self.board, self.board.run_dir)
+        self.assert_worker_timeout(lambda: direct.run_one_workflow_round(self.stop))
+        self.submit.assert_called_once()
+
+    def test_operator_probe_worker_timeout(self):
+        scheduler = SimpleNamespace(submit_probe=self.submit)
+        probe = queued_probe_callback(scheduler, self.board, "a", "schedule", {}, self.stop)
+        self.assert_worker_timeout(lambda: probe({"probe_kind": "operator_compare"}))
+        self.submit.assert_called_once()
+
+    def test_wait_timeout_keeps_same_submission_until_decision(self):
+        record = SimpleNamespace(accepted=False, apply_mode="precheck_reject", reject_reason="rejected",
+                                 eval_telemetry={}, seq_id=1, target_scope="launch")
+        with patch.object(self.future, "result", side_effect=[concurrent.futures.TimeoutError(), record]):
+            self.run_round()
+        self.assert_terminal("decided")
+
+    def test_wait_timeout_cancels_queued_request_on_stop(self):
+        def stop_while_waiting(timeout):
+            self.stop.set()
+            raise concurrent.futures.TimeoutError()
+
+        with patch.object(self.future, "result", side_effect=stop_while_waiting):
+            self.run_round()
+        self.assertTrue(self.future.cancelled())
+        self.assert_terminal("interrupted")

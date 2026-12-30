@@ -8,7 +8,6 @@ backward compatibility.
 from __future__ import annotations
 
 import ast
-import concurrent.futures
 import json
 import pathlib
 import re
@@ -51,6 +50,7 @@ from redrsi_serve.orchestration.workflow_helpers import (
     load_universal_workflow_policy,
     parse_inspect_targets,
     summarize_board_breakers_and_ortho,
+    wait_for_submission,
 )
 from redrsi_serve.source_control import published_source_dir
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
@@ -985,15 +985,10 @@ class ParallelNestedWorkflowRunner:
             )
             fut = self.scheduler.submit(req)
             self.board.observe_counts("agent_rounds", submitted=1)
-            # Observation timeouts must not abandon an executing GPU request and submit a competing one.
-            while True:
-                try:
-                    rec: AttemptRecord = fut.result(timeout=5.0)
-                    outcome = "decided"
-                    break
-                except concurrent.futures.TimeoutError:
-                    if stop_ev.is_set() and fut.cancel():
-                        return
+            rec: Optional[AttemptRecord] = wait_for_submission(fut, stop_ev.is_set)
+            if rec is None:
+                return
+            outcome = "decided"
 
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
