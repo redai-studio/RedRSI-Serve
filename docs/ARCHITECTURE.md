@@ -19,7 +19,7 @@ redrsi_serve/
 │   └── roofline.py                 # Analytical heterogeneous accelerator Speed-of-Light (Roofline) model
 │
 ├── orchestration/                  # Layer 2 — Multi-Agent Workflows & Verification Task Scheduler (§3.2–§3.4, §4.2)
-│   ├── llm_client.py               # Zero-dependency OpenAI-compatible solver client & JSON proposal extractor
+│   ├── llm_client.py               # Zero-dependency OpenAI-compatible & opt-in Gemini solver client & JSON proposal extractor
 │   ├── scheduler.py                # Duration-aware SJF + linear aging `CentralGPUScheduler` & CPU precheck pool
 │   ├── team.py                     # Concurrent specialist team specs, role prompts, & `AgentTeamManager`
 │   └── workflow_helpers.py         # `ThreadSafeTaskNotes`, workload diagnostics, & source-span inspector
@@ -51,6 +51,9 @@ redrsi_serve/
     ├── operator_probe.py           # Graph-replay resident micro-operator diagnostic
     ├── async_benchmark.py          # Asyncio HTTP/1.1 bounded-concurrency load generator
     ├── agent_session_bench.py      # Multi-turn multimodal agent session benchmark
+    ├── device_observer.py          # Phase-scoped exclusive GPU timeline & offline micro-gate evidence
+    ├── publication.py              # Git publication journal & idempotent receipt recovery
+    ├── source_control.py           # Revision-pinned read-only checkouts for concurrent source inspection
     ├── gui.py / web_dashboard.py   # Bilingual Terminal Kanban TUI & Web Observatory server
     └── demo.py                     # 0-GPU showcase generator
 ```
