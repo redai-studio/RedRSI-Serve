@@ -35,6 +35,7 @@ from redrsi_serve.board import (
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.investigator import (
     InvestigationBudget,
+    _USAGE_FIELDS,
     InvestigationToolbox,
     NativeReActInvestigator,
     TaskNotesManager,
@@ -296,6 +297,11 @@ class ParallelNestedWorkflowRunner:
             metrics = getattr(self.llm, "last_call_metrics", None)
             if isinstance(metrics, dict) and metrics:
                 self.board.observe_counts(f"llm_stage:{stage}", **metrics)
+                if stage == "investigate":
+                    # A cancelled retry cannot produce a completed investigation report.
+                    self.board.observe_counts("investigations", **{
+                        k: metrics[k] for k in _USAGE_FIELDS if metrics.get(k) is not None
+                    })
             else:
                 self.board.observe_counts(f"llm_stage:{stage}", logical_calls=1, wall_sec=time.monotonic() - start)
 
@@ -395,6 +401,7 @@ class ParallelNestedWorkflowRunner:
         start = time.monotonic()
         outcome = ""
         self.board.observe_counts("agent_rounds", started=1)
+        self.board.observe_counts(f"agent:{self.agent_id}", started=1)
 
         try:
             # =================================================================
@@ -661,8 +668,7 @@ class ParallelNestedWorkflowRunner:
                 out_dir=r_dir / "investigate",
             )
             self.board.observe_counts("investigations", completed=1, steps=inv_report["steps_used"],
-                                      wall_sec=inv_report["wall_sec"], **{"stop_" + inv_report["stop_reason"]: 1},
-                                      **{k: v for k, v in inv_report["usage"].items() if v is not None})
+                                      wall_sec=inv_report["wall_sec"], **{"stop_" + inv_report["stop_reason"]: 1})
             self.board.observe_counts("investigation_tools", **inv_report["tool_metrics"])
             if stop_ev.is_set():
                 return

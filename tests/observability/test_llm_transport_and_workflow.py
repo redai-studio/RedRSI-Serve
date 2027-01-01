@@ -13,19 +13,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
+from redrsi_serve import run
+from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.direct_goal import DirectGoalRunner
 from redrsi_serve.investigator import (
     ExternalCLIInvestigator, InvestigationBudget, NativeReActInvestigator, TaskNotesManager,
 )
+from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from redrsi_serve.operator_probe import queued_probe_callback
 from redrsi_serve.orchestration.llm_client import (
     OpenAICompatibleLLMClient, ProviderResponseError, WorkflowResponseError,
     _DIRECT_OPENER, _extract_json_dict,
 )
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
-from redrsi_serve.orchestration.team import DeepSeekAgentWorker
-from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
-from tests._support import make_board
+from redrsi_serve.orchestration.team import AgentTeamManager, DeepSeekAgentWorker
+from tests._support import make_board, temp_dir
 
 
 _provider_settings = contextlib.ExitStack()
@@ -607,3 +609,163 @@ class InvestigationUsageTests(_WorkflowCase):
             )
         for key in ("input_tokens", "output_tokens", "cache_eligible_tokens", "cached_input_tokens"):
             self.assertIsNone(report["usage"][key])
+
+
+class ShutdownAccountingTests(unittest.TestCase):
+    """The terminal board must include the last wire reply and the owning round."""
+
+    def setUp(self):
+        self.root = temp_dir(self)
+        self.llm = fixture_client()
+        self.skills = Mock()
+        self.skills.build_role_context.return_value = ("", [], [])
+
+    def stop_during_call(self, finish_reason, retire=False):
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def wire(*args, **kwargs):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("controller never drained the worker")
+            return reply('{"action":"insufficient_evidence"}', finish_reason,
+                         prompt_tokens=16, prompt_cache_hit_tokens=12, completion_tokens=5)
+
+        def start(team):
+            worker = team._spawn_worker(dict(agent_id="a", role="schedule", mission="test"), False)
+            workers.append(worker)
+            self.assertTrue(entered.wait(3))
+            if retire:
+                team.MIN_SPECIALISTS = 0
+                self.assertTrue(team.remove_agent_online("a", force=True)["ok"])
+            team.board.request_manual_stop("deadline")
+
+        root = self.root
+        engine = SimpleNamespace(engine_dir=root, engine_kind="sglang", model_introspection={},
+            accelerator_profile={}, profiler_report={}, slo_contract={}, accepted_runtime_launch={},
+            accepted_runtime_capabilities={}, baseline_startup_sec=0, weight_resident_only=False,
+            gpu_name="cpu", topology_summary="1x cpu", total_accelerators=1, request_stop=Mock(),
+            reference_pack="", reference_pack_sha256="", stop_server=Mock(side_effect=release.set))
+        init = dict(commit="base", baseline_ms=100, baseline_tok_s=1000,
+                    launch={}, roofline={"sol_max_output_tok_s":10000}, hotspots=[])
+        args = run._build_parser().parse_args(["start", "--model", str(root), "--disable-workflow-evolution"])
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(patch.multiple(run, signal=Mock(), enable_child_subreaper=Mock(),
+            reap_zombie_children=Mock(), _update_latest_symlink=Mock(), load_dotenv_if_present=Mock(),
+            ResidentSGLangEngine=Mock(return_value=engine), OpenAICompatibleLLMClient=Mock(return_value=self.llm),
+            initialize_with_recovery=Mock(return_value=init), RoleSkillsAndKnowledgeBase=Mock(return_value=self.skills),
+            CentralGPUScheduler=Mock(return_value=Mock(engine=engine))))
+        stack.enter_context(patch.object(run, "open", lambda *_: (root / "lock").open("a+"), create=True))
+        stack.enter_context(patch.object(AgentTeamManager, "start_initial_team", start))
+        stack.enter_context(patch.object(ParallelNestedWorkflowRunner, "_get_or_refresh_digest", return_value={}))
+        sent = stack.enter_context(patch.object(_DIRECT_OPENER, "open", side_effect=wire))
+        try:
+            self.assertEqual(run._run_controller_foreground(args, root), 0)
+            snapshot = json.loads((root / "shared_board.json").read_text())
+        finally:
+            release.set()
+            for worker in workers:
+                worker.stop()
+                worker._thread.join(3)
+        metrics = snapshot["micro_metrics"]
+        for key in ("agent_rounds", "agent:a"):
+            rounds = metrics[key]
+            self.assertEqual((rounds.get("started"), rounds.get("ended"), rounds.get("interrupted")), (1, 1, 1))
+        self.assertEqual(sent.call_count, 1)
+        audit, = (root / "llm_calls").glob("*.json")
+        self.assertEqual(json.loads(audit.read_text())["finish_reason"], finish_reason)
+        for key in ("llm", "llm_stage:investigate", "llm_agent:a"):
+            stats = metrics[key]
+            self.assertEqual((stats["attempts"], stats["responses"], stats["input_tokens"]), (1, 1, 16))
+            self.assertEqual(stats["cached_input_tokens"], 12)
+            self.assertEqual(stats["succeeded" if finish_reason == "stop" else "interrupted"], 1)
+        self.assertEqual(metrics["investigations"]["input_tokens"], 16)
+        self.assertEqual(snapshot["deepseek_telemetry"]["reported_completion_tokens"], 5)
+        for name in ("round_balance", "llm_balanced", "attempt_balance"):
+            self.assertTrue(snapshot["micro_gate"]["checks"][name])
+
+    def test_stop_after_first_truncated_response_does_not_send_retry(self):
+        self.stop_during_call("length")
+
+    def test_retired_worker_can_receive_a_final_response_after_removal(self):
+        self.stop_during_call("stop", retire=True)
+
+    def test_shutdown_while_waiting_for_transport_does_not_send(self):
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        team = AgentTeamManager(self.llm, Mock(), board, self.root, self.skills)
+        self.llm.metrics_board = board
+        # Stop while the logical request waits to acquire a wire slot.
+        with patch.object(self.llm, "_llm_sem") as sem, \
+                patch.object(_DIRECT_OPENER, "open", return_value=reply()) as send:
+            sem.__enter__.side_effect = team.stop_all
+            with self.assertRaises(concurrent.futures.CancelledError):
+                self.llm.chat_json("role", "task")
+        send.assert_not_called()
+        board.finalize_shutdown()
+        data = json.loads(board.board_file.read_text())
+        counts = data["micro_metrics"]["llm"]
+        self.assertEqual((counts["interrupted"], counts["logical_calls"], counts.get("attempts", 0)), (1, 1, 0))
+        self.assertTrue(data["micro_gate"]["checks"]["attempt_balance"])
+        self.assertTrue(data["micro_gate"]["checks"]["llm_balanced"])
+
+    def test_no_new_specialist_after_shutdown(self):
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        team = AgentTeamManager(self.llm, Mock(), board, self.root, self.skills)
+        team.stop_all()
+        with patch("redrsi_serve.orchestration.team.DeepSeekAgentWorker.start") as start:
+            self.assertFalse(team.spawn_agent_online({"role": "schedule"})["ok"])
+        start.assert_not_called()
+
+    def rejected_reply(self, protocol, body):
+        llm = fixture_client(protocol=protocol)
+        llm.audit_dir = self.root / "llm_calls"
+        board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        with patch.object(_DIRECT_OPENER, "open", return_value=wire_response(body)) as send:
+            with self.assertRaises(ProviderResponseError) as error:
+                llm.chat_json_with_stats("system", "task", agent_id="a", board=board)
+        send.assert_called_once()
+        board.finalize_shutdown(llm.local_usage())
+        snapshot = json.loads(board.board_file.read_text())
+        metrics = snapshot["micro_metrics"]
+        self.assertEqual(metrics["llm"], metrics["llm_agent:a"])
+        self.assertEqual(snapshot["deepseek_telemetry"]["total_calls"], 1)
+        record, = llm.audit_dir.glob("*.json")
+        audit = json.loads(record.read_text())
+        self.assertNotIn("untrusted", str(error.exception) + str(audit) + str(snapshot))
+        self.assertFalse(audit["accepted_response"])
+        self.assertEqual(audit["error"], "provider")
+        for key in ("failed", "provider_errors", "responses", "attempts"):
+            self.assertEqual(metrics["llm"][key], 1)
+        return audit, metrics["llm"], snapshot["deepseek_telemetry"]
+
+    def test_blocked_gemini_reply_preserves_billed_usage_without_candidate(self):
+        audit, stats, live = self.rejected_reply("gemini", {
+            "promptFeedback": {"blockReason": "untrusted"},
+            "usageMetadata": {"promptTokenCount": 16, "cachedContentTokenCount": 4,
+                              "thoughtsTokenCount": 3, "totalTokenCount": 19},
+        })
+        self.assertEqual(audit["usage"]["completion_tokens"], 3)
+        self.assertEqual((stats["input_tokens"], stats["cached_input_tokens"], stats["reasoning_tokens"]), (16, 4, 3))
+        self.assertEqual((live["reported_prompt_tokens"], live["reported_completion_tokens"]), (16, 3))
+
+    def test_filtered_openai_reply_cannot_leak_untrusted_metadata(self):
+        audit, stats, live = self.rejected_reply("openai", {
+            "choices": [{"finish_reason": "content_filter", "message": {"content": "untrusted"}}],
+            "usage": {"prompt_tokens": 16, "completion_tokens": 3, "untrusted": 42,
+                      "prompt_tokens_details": {"cached_tokens": 0, "raw": "untrusted"}},
+        })
+        self.assertEqual(audit["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual((stats["input_tokens"], stats["output_tokens"], stats["cached_input_tokens"]), (16, 3, 0))
+        self.assertEqual(live["per_agent_usage"]["a"]["completion_tokens"], 3)
+
+    def test_invalid_envelope_without_usage_does_not_create_reported_zeros(self):
+        audit, stats, live = self.rejected_reply("openai", {"error": {"message": "untrusted"}})
+        self.assertEqual(audit["usage"], {})
+        self.assertNotIn("input_tokens", stats)
+        self.assertNotIn("output_tokens", stats)
+        self.assertEqual(live["reported_usage_calls"], 0)
+
+    def test_native_stop_without_visible_content_does_not_retry(self):
+        self.rejected_reply("gemini", {"candidates": [{"finishReason": "STOP"}]})

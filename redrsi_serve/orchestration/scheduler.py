@@ -130,7 +130,8 @@ class CentralGPUScheduler:
         return self._service_costs.get(key, default[key])
 
     def _event(self, event, item=None, **extra):
-        if self._stop_ev.is_set():
+        # stop() cancels queued futures, but a running dispatch still settles.
+        if self._stop_ev.is_set() and event not in ('started', 'finished'):
             return
         record = {'ts': time.time(), 'event': event, **extra}
         if item is not None:

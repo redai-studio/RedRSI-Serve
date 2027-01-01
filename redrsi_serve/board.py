@@ -636,9 +636,11 @@ class SharedOptimizationBoard:
             self.stop_reason = reason
             self._persist_unlocked()
 
-    def finalize_shutdown(self) -> None:
+    def finalize_shutdown(self, llm_usage=None) -> None:
         """Late agent replies must not make a stopped controller look active."""
         with self._lock:
+            if isinstance(llm_usage, dict):
+                self.deepseek_live.update(llm_usage)
             self._shutdown_complete=True
             self.device_timeline.finish()
             for agent in self.agent_live.values():
@@ -936,8 +938,8 @@ def gate_report(board, metrics, *, final):
     wall = gpu["wall_sec"]
     checks = {
         "card_time_conserved": abs(gpu["capacity_card_sec"] - sum(phases.values())) < 1e-5,
-        "llm_balanced": llm.get("logical_calls", 0) == llm.get("failed", 0) + llm.get("succeeded", 0),
-        "attempt_balance": attempts == llm.get("logical_calls", 0) + llm.get("retries", 0),
+        "llm_balanced": llm.get("logical_calls", 0) == sum(llm.get(k, 0) for k in ("failed", "succeeded", "interrupted")),
+        "attempt_balance": attempts + llm.get("unsent", 0) == llm.get("logical_calls", 0) + llm.get("retries", 0),
         "classified": not ends.get("unclassified"),
         "writes_ok": not control.get("board_write_errors"),
         "terminal_balance": submitted == sum(ends.values()) if final and submitted else None,

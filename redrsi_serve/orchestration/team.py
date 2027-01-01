@@ -397,7 +397,8 @@ class AgentTeamManager:
         self.static_workflow_lock: bool = bool(static_workflow_lock)
         self.scheduler.team_mgr_ref = self
         self.task_notes = ThreadSafeTaskNotes(board.run_dir)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._threads: List[threading.Thread] = []
         self.workers: Dict[str, DeepSeekAgentWorker] = {}
         self._stop_ev = threading.Event()
         self._ds_poller = threading.Thread(target=self._poll_deepseek_load_loop, name="ds-load-poller", daemon=True)
@@ -475,6 +476,8 @@ class AgentTeamManager:
             spec["agent_id"] = aid
 
         w = self._spawn_worker(spec, hot_plugged=True)
+        if w is None:
+            return {"ok": False, "error": "Team stopping"}
         self.board.record_fleet_event("spawn", w.agent_id, w.role, reason=reason or w.mission[:100])
         return {"ok": True, "agent_id": w.agent_id, "role": w.role, "active_team_size": len(self.workers)}
 
@@ -538,7 +541,9 @@ class AgentTeamManager:
                     applied_notes.append(f"spawned {res['agent_id']} [{res['role']}]")
         return applied_notes
 
-    def _spawn_worker(self, spec: Dict[str, Any], hot_plugged: bool) -> DeepSeekAgentWorker:
+    def _spawn_worker(self, spec: Dict[str, Any], hot_plugged: bool) -> Optional[DeepSeekAgentWorker]:
+        if self._stop_ev.is_set():
+            return None
         w = DeepSeekAgentWorker(
             spec=spec,
             llm=self.llm,
@@ -563,8 +568,13 @@ class AgentTeamManager:
             hot_plugged=hot_plugged,
         )
         with self._lock:
+            if self._stop_ev.is_set():
+                return None
             self.workers[w.agent_id] = w
-        w.start()
+            # A retired specialist may still be processing a billed reply.
+            self._threads = [t for t in self._threads if t.is_alive()]
+            self._threads.append(w._thread)
+            w.start()
         return w
 
     def _poll_deepseek_load_loop(self) -> None:
@@ -604,3 +614,15 @@ class AgentTeamManager:
             all_w = list(self.workers.values())
         for w in all_w:
             w.stop()
+        self.llm.request_stop()
+
+    def wait_for_stop(self, timeout: float = 250.0) -> None:
+        # One shared deadline, allowing the longest existing wire timeout (240 s).
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            threads = [self._ds_poller, *self._threads]
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(max(0.0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    raise TimeoutError(f"Shutdown did not finish {thread.name}")

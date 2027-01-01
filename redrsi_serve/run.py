@@ -400,8 +400,14 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 export_out_of_the_box_deliverable(engine, board)
             except Exception:
                 pass
-        board.finalize_shutdown()
-        owner_lock.close()
+        try:
+            team_mgr.wait_for_stop()
+        except TimeoutError as exc:
+            board.request_failure(str(exc))
+            raise
+        finally:
+            board.finalize_shutdown(llm.local_usage())
+            owner_lock.close()
 
 
 def _spawn_detached_web_server(run_dir: pathlib.Path, runs_root: pathlib.Path, port: int, lang: str = "en") -> Optional[int]:

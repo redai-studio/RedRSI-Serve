@@ -112,6 +112,24 @@ class MeasurementLifecycleTests(_MeasurementCase):
         self.assertEqual(entry["measurement_terminal"], "full_slo_rejected")
         self.assertEqual(self.board.full_dict()["rejected_count"], 1)
 
+    def test_dispatch_finishing_during_shutdown_still_records_service_time(self):
+        engine = self.engine()
+        scheduler = self.make_scheduler(engine)
+
+        def final_batch():
+            scheduler.stop(wait=False)
+            return {"latency_ms": 99.7, "output_tok_s": 1003, "error_rate": 0}
+
+        engine._run_speed_once.side_effect = final_batch
+        with patch("redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene",
+                   return_value=(True, "", {})):
+            rec = self.submit_launch(scheduler, "last")
+        self.assertEqual(rec.after_ms, 99.7)
+        events = map(json.loads, (self.root / "scheduler_events.jsonl").read_text().splitlines())
+        dispatch = [e for e in events if e.get("req_id") == "last" and e["event"] != "enqueued"]
+        self.assertEqual([e["event"] for e in dispatch], ["started", "finished"])
+        self.assertGreater(dispatch[-1]["service_sec"], 0)
+
     def engine(self):
         engine = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
         engine.engine_dir = engine.run_dir = self.root

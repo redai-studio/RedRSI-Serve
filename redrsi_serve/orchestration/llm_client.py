@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import CancelledError
 import json
 import math
 import os
@@ -71,40 +72,51 @@ def _is_private_or_local_url(url: str) -> bool:
     )
 
 
-def _count_usage(stats: Counter, usage: Any) -> None:
-    """Count billed retries too. Missing cache accounting is not a cache miss."""
+def _count_usage(stats: Counter, usage: Any) -> Dict[str, Any]:
+    """Count billed replies and return only validated usage fields for the audit."""
     if not isinstance(usage, dict) or not usage:
-        return
+        return {}
 
     def count(value: Any) -> Optional[int]:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
         return None
 
+    reported = {}
     inputs = count(usage.get("prompt_tokens"))
     outputs = count(usage.get("completion_tokens"))
     if inputs is not None:
+        reported["prompt_tokens"] = inputs
         stats["input_reported"] += 1
         stats["input_tokens"] += inputs
         details = usage.get("prompt_tokens_details")
         cached = count(details.get("cached_tokens")) if isinstance(details, dict) else None
+        from_details = cached is not None
         if cached is None:
             cached = count(usage.get("prompt_cache_hit_tokens"))
         if cached is not None and cached <= inputs:
+            if from_details:
+                reported["prompt_tokens_details"] = {"cached_tokens": cached}
+            else:
+                reported["prompt_cache_hit_tokens"] = cached
             stats["cache_reported"] += 1
             stats["cache_eligible_tokens"] += inputs
             stats["cached_input_tokens"] += cached
     if outputs is not None:
+        reported["completion_tokens"] = outputs
         stats["output_reported"] += 1
         stats["output_tokens"] += outputs
         details = usage.get("completion_tokens_details")
         reasoning = count(details.get("reasoning_tokens")) if isinstance(details, dict) else None
         if reasoning is not None and reasoning <= outputs:
+            reported["completion_tokens_details"] = {"reasoning_tokens": reasoning}
             stats["reasoning_tokens"] += reasoning
     cost = usage.get("cost_usd")
     if type(cost) in (float, int) and 0 <= cost < math.inf:
+        reported["cost_usd"] = cost
         stats["cost_reported"] += 1
         stats["cost_usd"] += cost
+    return reported
 
 
 def _gemini_request(base, key, payload):
@@ -122,15 +134,21 @@ def _gemini_request(base, key, payload):
     return req
 
 
-def _gemini_response(body):
-    """Normalize visible text and billed usage before the shared validation and accounting."""
+def _gemini_choice(body):
     candidate = (body.get("candidates") or [{}])[0]
     finish = candidate.get("finishReason")
     if finish not in ("STOP", "MAX_TOKENS"):
         raise ProviderResponseError("Gemini did not return a completed candidate")
     parts = (candidate.get("content") or {}).get("parts") or []
     text = "".join(p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str))
-    meta = body.get("usageMetadata") or {}
+    if finish == "STOP" and not text:
+        raise ProviderResponseError("Missing solver response text")
+    return {"message": {"content": text}, "finish_reason": "length" if finish == "MAX_TOKENS" else "stop"}
+
+
+def _gemini_usage(meta):
+    if not isinstance(meta, dict):
+        return {}
     counts = {k: v for k, v in meta.items() if type(v) is int and v >= 0}
     usage = {}
     if "promptTokenCount" in counts:
@@ -143,8 +161,7 @@ def _gemini_response(body):
         usage["completion_tokens"] = counts["candidatesTokenCount"] + counts.get("thoughtsTokenCount", 0)
     elif "prompt_tokens" in usage and counts.get("totalTokenCount", -1) >= usage["prompt_tokens"]:
         usage["completion_tokens"] = counts["totalTokenCount"] - usage["prompt_tokens"]
-    return {"choices": [{"message": {"content": text}, "finish_reason": "length" if finish == "MAX_TOKENS" else "stop"}],
-            "usage": usage}
+    return usage
 
 
 class OpenAICompatibleLLMClient:
@@ -214,6 +231,7 @@ class OpenAICompatibleLLMClient:
         self._stats_lock = threading.Lock()
         self.metrics_board: Optional[SharedOptimizationBoard] = None
         self._local = threading.local()
+        self._stopping = threading.Event()
         self._inflight = 0
         self._llm_sem = threading.BoundedSemaphore(max(2, int(os.environ.get("ORSI_LLM_CONCURRENCY", "6"))))
         self.total_calls = 0
@@ -222,6 +240,10 @@ class OpenAICompatibleLLMClient:
         self.reported_completion_tokens = 0
         self.per_agent_usage: Dict[str, Dict[str, int]] = {}
         self._tok_s_sum = 0.0
+
+    def request_stop(self) -> None:
+        """Drain sent requests but do not issue any more calls or retries."""
+        self._stopping.set()
 
     @property
     def last_call_metrics(self) -> Dict[str, Any]:
@@ -247,6 +269,11 @@ class OpenAICompatibleLLMClient:
                                      max_tokens, reasoning_effort, agent_id, board, stats)
             stats["succeeded"] = 1
             return result
+        except CancelledError:
+            stats["interrupted"] = 1
+            if not stats["attempts"]:
+                stats["unsent"] = 1
+            raise
         except Exception as exc:
             stats["failed"] = 1
             if isinstance(getattr(exc, "reason", exc), TimeoutError):
@@ -294,6 +321,8 @@ class OpenAICompatibleLLMClient:
         last_error = ""
         call_id = uuid.uuid4().hex
         for retry in range(3):
+            if self._stopping.is_set():
+                raise CancelledError("Solver stopping")
             if self.protocol == "gemini":
                 req = _gemini_request(self.api_base, self.api_key, payload)
             else:
@@ -304,6 +333,8 @@ class OpenAICompatibleLLMClient:
                 with self._llm_sem:
                     send = time.monotonic()
                     stats["semaphore_wait_sec"] += send - wait_start
+                    if self._stopping.is_set():
+                        raise CancelledError("Solver stopping")
                     stats["attempts"] += 1
                     stats["retries"] += int(retry > 0)
                     with self._stats_lock:
@@ -339,22 +370,12 @@ class OpenAICompatibleLLMClient:
                 stats["parameter_fallbacks"] += 1
                 continue
             stats["responses"] += 1
-            try:
-                if self.protocol == "gemini":
-                    body = _gemini_response(body)
-                _count_usage(stats, body.get("usage"))
-                choice = body["choices"][0]
-                content = choice["message"].get("content")
-            except (AttributeError, IndexError, KeyError, TypeError) as exc:
-                raise ProviderResponseError("Missing solver response envelope") from exc
-            if choice.get("finish_reason") == "content_filter":
-                raise ProviderResponseError("Provider filtered the response")
-            if not isinstance(content, str):
-                if choice.get("finish_reason") not in ("length", "max_tokens"):
-                    raise ProviderResponseError("Missing solver response text")
-                content = ""
-            usage = body.get("usage") or {}
-            completion = int(usage.get("completion_tokens") or 0)
+            # Filtered or incomplete replies can still carry billed usage.
+            if not isinstance(body, dict):
+                body = {}
+            raw_usage = _gemini_usage(body.get("usageMetadata")) if self.protocol == "gemini" else body.get("usage")
+            usage = _count_usage(stats, raw_usage)
+            completion = usage.get("completion_tokens", 0)
             total_completion += completion
             elapsed = max(.05, time.monotonic()-t0)
             with self._stats_lock:
@@ -372,34 +393,42 @@ class OpenAICompatibleLLMClient:
                         ag_u["completion_tokens"] += completion
             if usage and agent_id and board is not None:
                 board.record_agent_token_usage(agent_id, int(usage.get("prompt_tokens") or 0), completion)
-            audit = {"ts":time.time(), "agent_id":agent_id, "retry":retry, "finish_reason":choice.get("finish_reason"),
+            audit = {"ts":time.time(), "agent_id":agent_id, "retry":retry, "finish_reason":None,
                      "call_id":call_id, "request_sha256":hashlib.sha256(req.data).hexdigest(),
                      "wire_sec":wire_sec, "semaphore_wait_sec":send-wait_start, "concurrency":concurrency,
                      "max_tokens":payload["max_tokens"], "reasoning_effort":payload.get("reasoning_effort"), "usage":usage,
                      "prompt_sha256":hashlib.sha256((system_prompt+user_prompt).encode()).hexdigest()}
             invalid_kind = "truncated"
             try:
-                if choice.get("finish_reason") in ("length", "max_tokens"):
+                try:
+                    choice = _gemini_choice(body) if self.protocol == "gemini" else body["choices"][0]
+                    finish = choice.get("finish_reason")
+                    if finish in ("stop", "length", "max_tokens", "content_filter", "tool_calls", "function_call"):
+                        audit["finish_reason"] = finish
+                    content = choice["message"].get("content")
+                except (AttributeError, IndexError, KeyError, TypeError) as exc:
+                    raise ProviderResponseError("Missing solver response envelope") from exc
+                if finish == "content_filter":
+                    raise ProviderResponseError("Provider filtered the response")
+                if finish in ("length", "max_tokens"):
                     raise ValueError("Completion was truncated; no candidate may be extracted")
+                if not isinstance(content, str):
+                    raise ProviderResponseError("Missing solver response text")
                 invalid_kind = "invalid_json"
                 obj = _extract_json_dict(content)
                 invalid_kind = "placeholder"
                 if any(str(obj.get(k, "")).strip() in ("...", "…") for k in ("action", "summary", "target_scope")):
                     raise ValueError("Response copied placeholder schema instead of a decision")
                 audit["accepted_response"] = True
-                audit_dir = getattr(self, "audit_dir", None)
-                if audit_dir:
-                    audit_dir.mkdir(parents=True, exist_ok=True)
-                    (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
                 return obj, round(elapsed,2), round(total_completion/elapsed,1)
+            except ProviderResponseError:
+                stats["provider_errors"] += 1
+                audit.update(accepted_response=False, error="provider")
+                raise
             except ValueError as exc:
                 stats[invalid_kind] += 1
                 last_error = str(exc)
                 audit.update(accepted_response=False, error=last_error)
-                audit_dir = getattr(self, "audit_dir", None)
-                if audit_dir:
-                    audit_dir.mkdir(parents=True, exist_ok=True)
-                    (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
                 payload["max_tokens"] = min(32768, payload["max_tokens"]*2)
                 if not getattr(self, "_provider_rejects_chat_template_kwargs", False):
                     payload["chat_template_kwargs"] = {"thinking": False}
@@ -410,16 +439,18 @@ class OpenAICompatibleLLMClient:
                     + "Return a complete, concrete JSON decision directly using the supplied schema (start with '{' and end with '}'); "
                     + "if evidence is insufficient, use the schema's supported investigation or abstention action."
                 )
+            finally:
+                audit_dir = getattr(self, "audit_dir", None)
+                if audit_dir:
+                    audit_dir.mkdir(parents=True, exist_ok=True)
+                    (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
         raise WorkflowResponseError(f"No complete grounded LLM response after bounded retries: {last_error}")
 
     def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.35, timeout: float = 150.0) -> Dict[str, Any]:
         obj, _, _ = self.chat_json_with_stats(system_prompt, user_prompt, temperature=temperature, timeout=timeout)
         return obj
 
-    def query_server_load(self) -> Dict[str, Any]:
-        parsed = urllib.parse.urlparse(self.api_base)
-        root_url = f"{parsed.scheme}://{parsed.netloc}"
-        opener = _DIRECT_OPENER if self._use_direct else _ENV_OPENER
+    def local_usage(self) -> Dict[str, Any]:
         with self._stats_lock:
             avg_c = round(self._tok_s_sum / max(1, self.total_calls), 1) if self.total_calls else 0.0
             calls = self.total_calls
@@ -427,13 +458,19 @@ class OpenAICompatibleLLMClient:
                            "reported_prompt_tokens": self.reported_prompt_tokens,
                            "reported_completion_tokens": self.reported_completion_tokens,
                            "per_agent_usage": {k: dict(v) for k, v in self.per_agent_usage.items()}}
-        info: Dict[str, Any] = {
+        return {
             **token_usage,
             "model": self.model,
             "api_base": self.api_base,
             "total_calls": calls,
             "avg_client_tok_s": avg_c,
         }
+
+    def query_server_load(self) -> Dict[str, Any]:
+        parsed = urllib.parse.urlparse(self.api_base)
+        root_url = f"{parsed.scheme}://{parsed.netloc}"
+        opener = _DIRECT_OPENER if self._use_direct else _ENV_OPENER
+        info = self.local_usage()
         if self.protocol == "gemini":
             return info
         try:
