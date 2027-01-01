@@ -448,3 +448,138 @@ class RankReceiptTests(unittest.TestCase):
                 self.assertFalse(self.send('revert')[0])
         self.e._vllm_control = lambda *a, **kw: {'ok': True}
         self.assertFalse(self.send('commit')[0])
+
+
+class NextnGraphTests(unittest.TestCase):
+    """NEXTN capture and rollback must rebuild all consumers of the target graph."""
+
+    setup_module = 'sglang.srt.model_executor.model_runner_components.cuda_graph_setup'
+
+    def setUp(self):
+        for key, value in (('_GRAPH_DIRTY', False), ('_ACTIVE_BACKUP', None), ('_LAST_GRAPH_STAGES', [])):
+            saved = patch.object(hook, key, value)
+            saved.start()
+            self.addCleanup(saved.stop)
+
+    def test_public_draft_capture_after_target_on_apply_and_revert(self):
+        calls = []
+        self.scheduler = NS(
+            tp_worker=NS(model_runner=NS(init_decode_cuda_graph=lambda: calls.append('target'))),
+            draft_worker=NS(init_cuda_graphs=lambda: calls.append('draft')),
+        )
+        with patch.dict(sys.modules, {self.setup_module: NS(drop_elastic_cuda_graph_state=Mock())}):
+            out = hook._apply_hot_sched(self.scheduler, {'updates': {}, 'recapture_decode_graph': True})
+            self.assertTrue(hook._revert_active(self.scheduler)['ok'])
+        self.assertEqual(calls, ['target', 'draft', 'target', 'draft'])
+        self.assertIn('spec_draft', out['graph_stages_recaptured'])
+
+    def test_public_capture_failure_cannot_fall_through_to_legacy(self):
+        draft = NS(init_cuda_graphs=Mock(side_effect=RuntimeError('draft capture failed')),
+                   _capture_cuda_graphs=Mock())
+        with self.assertRaisesRegex(RuntimeError, 'draft capture failed'):
+            hook._maybe_recapture_draft_worker_graphs(NS(draft_worker=draft))
+        draft._capture_cuda_graphs.assert_not_called()
+        self.assertNotIn('spec_draft', hook._LAST_GRAPH_STAGES)
+
+    def test_legacy_and_no_draft(self):
+        draft = NS(_capture_cuda_graphs=Mock())
+        hook._maybe_recapture_draft_worker_graphs(None)
+        hook._maybe_recapture_draft_worker_graphs(NS(draft_worker=None))
+        self.assertEqual(hook._LAST_GRAPH_STAGES, [])
+        hook._maybe_recapture_draft_worker_graphs(NS(draft_worker=draft))
+        draft._capture_cuda_graphs.assert_called_once_with()
+        self.assertEqual(hook._LAST_GRAPH_STAGES, ['spec_draft'])
+
+    def test_prefill_capture_does_not_reuse_live_index_buffers(self):
+        # SGLang shares these buffers across consecutive graph instances.
+        live = [1]
+        old = NS(buffers=NS(reset_index_buffers=live.clear))
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=old,
+                decode_cuda_graph_runner=None, init_decode_cuda_graph=Mock())
+
+        def capture(**kwargs):
+            if live:
+                raise RuntimeError('previous request mask is still in use')
+            return NS(runner=old)
+
+        native = NS(drop_elastic_cuda_graph_state=Mock(), capture_prefill_graph=capture)
+        with patch.dict(sys.modules, {self.setup_module: native}):
+            self.assertTrue(hook._recapture_code_graphs_cleanly(mr))
+        self.assertFalse(live)
+
+    def test_attention_update_resets_inputs_before_releasing_graphs(self):
+        calls = []
+        old = NS(buffers=NS(reset_index_buffers=lambda: calls.append('reset')))
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=old,
+                decode_cuda_graph_runner=None, init_attention_backends=lambda: calls.append('backend'))
+        native = NS(drop_elastic_cuda_graph_state=lambda **_: calls.append('drop'))
+        with patch.dict(sys.modules, {self.setup_module: native}), patch.object(hook, '_call_recapture_all', return_value=True):
+            hook._apply_hot_sched(NS(tp_worker=NS(model_runner=mr)),
+                                  {'updates': {'linear_attn_verify_backend': 'flashinfer'}})
+        self.assertEqual(calls, ['reset', 'drop', 'backend'])
+
+    def test_draft_reuses_only_sanitized_inputs(self):
+        calls = []
+        draft = NS(cuda_graph_runner=NS(buffers=NS(reset_index_buffers=lambda: calls.append('draft'))),
+                   cuda_graph_runner_for_draft_extend=NS(buffers=NS(reset_index_buffers=lambda: calls.append('extend'))))
+        worker = NS(draft_worker=draft, init_cuda_graphs=lambda: calls.append('capture'))
+        hook._maybe_recapture_draft_worker_graphs(NS(draft_worker=worker))
+        self.assertEqual(calls, ['draft', 'extend', 'capture'])
+
+    def test_release_old_draft_graphs_before_target_capture(self):
+        calls = []
+
+        def runner(name):
+            return NS(backend=NS(cleanup=lambda: calls.append(name)))
+
+        def capture(**kwargs):
+            calls.append('capture target')
+            return NS(runner=runner('new'))
+
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=runner('target prefill'),
+                decode_cuda_graph_runner=runner('target verify'), init_decode_cuda_graph=Mock())
+        draft_mr = NS(prefill_cuda_graph_runner=runner('draft prefill'), eager_runner=object())
+        draft = NS(draft_runner=draft_mr, cuda_graph_runner=runner('draft decode'),
+                   cuda_graph_runner_for_draft_extend=None)
+        dw = NS(draft_worker=draft, init_cuda_graphs=lambda: calls.append('capture draft'))
+        native = NS(drop_elastic_cuda_graph_state=lambda **kw: kw['decode_runner'].backend.cleanup(),
+                    capture_prefill_graph=capture)
+        with patch.dict(sys.modules, {self.setup_module: native}):
+            self.assertTrue(hook._recapture_code_graphs_cleanly(mr, NS(draft_worker=dw)))
+        self.assertCountEqual(calls[:-2], ['target prefill', 'target verify', 'draft prefill', 'draft decode'])
+        self.assertEqual(calls[-2:], ['capture target', 'capture draft'])
+
+    def test_decode_only_change_cannot_leave_a_live_prefill_on_the_draft_pool(self):
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=object())
+        scheduler = NS(draft_worker=NS(init_cuda_graphs=Mock()))
+        with patch.object(hook, '_recapture_code_graphs_cleanly') as all_graphs, \
+                patch.object(hook, '_recapture_decode_graph_cleanly') as decode:
+            hook._call_recapture_decode(mr, scheduler)
+            all_graphs.assert_called_once_with(mr, scheduler=scheduler)
+            decode.assert_not_called()
+
+    def test_decode_bucket_change_also_rebuilds_shared_prefill_without_a_draft(self):
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=object())
+        scheduler = NS(tp_worker=NS(model_runner=mr), draft_worker=None)
+        with patch.object(hook, '_mutate_live_cuda_graph_config_in_place', return_value=True), \
+                patch.object(hook, '_recapture_code_graphs_cleanly', return_value=True) as both, \
+                patch.object(hook, '_recapture_decode_graph_cleanly', return_value=True) as decode:
+            hook._apply_hot_sched(scheduler, {'updates': {'cuda_graph_bs_decode': [1, 2, 4, 8, 16, 20, 344]}})
+            both.assert_called_once_with(mr)
+            decode.assert_not_called()
+
+    def test_decode_bucket_change_keeps_eager_prefill(self):
+        mr = NS(eager_runner=object())
+        with patch.object(hook, '_recapture_code_graphs_cleanly') as both, \
+                patch.object(hook, '_recapture_decode_graph_cleanly') as decode:
+            for runner in (None, mr.eager_runner):
+                mr.prefill_cuda_graph_runner = runner
+                hook._call_recapture_decode(mr, NS(draft_worker=None))
+            self.assertEqual(decode.call_count, 2)
+            both.assert_not_called()
+
+    def test_kunlun_preserves_boot_graph_with_captured_prefill(self):
+        mr = NS(eager_runner=object(), prefill_cuda_graph_runner=object(),
+                decode_cuda_graph_runner=object(), server_args=NS(attention_backend='kunlun'))
+        self.assertFalse(hook._call_recapture_decode(mr, NS(draft_worker=None)))
+        self.assertEqual(hook._LAST_GRAPH_STAGES, ['kunlun_decode_graph_preserved'])

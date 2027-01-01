@@ -266,9 +266,38 @@ def _call_recapture_all(mr: Any, scheduler: Any) -> bool:
 
 
 def _call_recapture_decode(mr: Any, scheduler: Any) -> bool:
+    # SGLang's elastic decode teardown resets the shared pool. Even without
+    # a draft worker, a captured prefill must not outlive that pool.
+    prefill = getattr(mr, "prefill_cuda_graph_runner", None)
+    if (prefill is not None and prefill is not getattr(mr, "eager_runner", None)
+            and getattr(getattr(mr, "server_args", None), "attention_backend", None) != "kunlun"):
+        return _call_recapture_all(mr, scheduler)
     if getattr(scheduler, "draft_worker", None) is not None:
         return _recapture_decode_graph_cleanly(mr, scheduler=scheduler)
     return _recapture_decode_graph_cleanly(mr)
+
+
+def _reset_graph_indices(runner: Any) -> None:
+    # SGLang coalesces input buffers across graph instances. Prefill and draft
+    # capture must not replay the previous request's pool indices or track mask.
+    reset = getattr(getattr(runner, "buffers", None), "reset_index_buffers", None)
+    if callable(reset):
+        reset()
+
+
+def _drop_draft_graphs(scheduler: Optional[Any], drop: Any) -> None:
+    # Target and draft share a capture pool. Retiring a previous generation
+    # after the new target has captured can invalidate its replay workspace.
+    worker = getattr(scheduler, "draft_worker", None)
+    draft = getattr(worker, "draft_worker", worker)
+    mr = getattr(draft, "draft_runner", None)
+    eager = getattr(mr, "eager_runner", None)
+    for runner in (getattr(mr, "prefill_cuda_graph_runner", None),
+                   getattr(draft, "cuda_graph_runner", None),
+                   getattr(draft, "cuda_graph_runner_for_draft_extend", None)):
+        if runner is not None and runner is not eager and hasattr(runner, "backend"):
+            _reset_graph_indices(runner)
+            drop(decode_runner=runner, eager_runner=eager)
 
 
 def _maybe_recapture_draft_worker_graphs(scheduler: Optional[Any]) -> None:
@@ -279,8 +308,13 @@ def _maybe_recapture_draft_worker_graphs(scheduler: Optional[Any]) -> None:
     dw = getattr(scheduler, "draft_worker", None)
     if dw is None:
         return
-    if hasattr(dw, "_capture_cuda_graphs"):
-        dw._capture_cuda_graphs()
+    capture = getattr(dw, "init_cuda_graphs", None) or getattr(dw, "_capture_cuda_graphs", None)
+    if callable(capture):
+        # The spec-v2 wrapper owns the placement scopes of the draft worker.
+        draft = getattr(dw, "draft_worker", dw)
+        _reset_graph_indices(getattr(draft, "cuda_graph_runner", None))
+        _reset_graph_indices(getattr(draft, "cuda_graph_runner_for_draft_extend", None))
+        capture()
         if "spec_draft" not in _LAST_GRAPH_STAGES:
             _LAST_GRAPH_STAGES.append("spec_draft")
 
@@ -316,6 +350,7 @@ def _recapture_decode_graph_cleanly(mr: Any, scheduler: Optional[Any] = None) ->
                 decode_runner=decode,
                 eager_runner=eager,
             )
+            _drop_draft_graphs(scheduler, drop_elastic_cuda_graph_state)
         mr.decode_cuda_graph_runner = None
         if want_disabled:
             mr.decode_cuda_graph_captured = False
@@ -366,12 +401,14 @@ def _recapture_code_graphs_cleanly(mr: Any, scheduler: Optional[Any] = None) -> 
         decode = getattr(mr, 'decode_cuda_graph_runner', None)
         had_decode = decode is not None and decode is not eager
         if prefill is not None and prefill is not eager:
+            _reset_graph_indices(prefill)
             drop_elastic_cuda_graph_state(decode_runner=prefill, eager_runner=eager)
         if had_decode:
             drop_elastic_cuda_graph_state(decode_runner=decode, eager_runner=eager)
         mr.prefill_cuda_graph_runner = eager
         if had_decode:
             mr.decode_cuda_graph_runner = None
+        _drop_draft_graphs(scheduler, drop_elastic_cuda_graph_state)
         if want_prefill:
             capture = capture_prefill_graph(model_runner=mr, eager_runner=eager)
             mr.prefill_cuda_graph_runner = capture.runner
@@ -920,6 +957,7 @@ def _apply_hot_sched(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
     attn_backend_rebuilt = False
     if (set(updates) & hot_attn_keys) and mr is not None and hasattr(mr, "init_attention_backends"):
         # Release existing CUDA graph references before re-binding attention backends
+        _reset_graph_indices(getattr(mr, "prefill_cuda_graph_runner", None))
         try:
             from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
                 drop_elastic_cuda_graph_state,
