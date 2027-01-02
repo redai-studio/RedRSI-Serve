@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.agent_session_bench import MultiTurnAgentSessionSuite
@@ -44,6 +45,7 @@ from redrsi_serve.runtime.hardware import (
 from redrsi_serve.runtime.hotswap import EngineHotSwapMixin
 from redrsi_serve.runtime.lifecycle import EngineLifecycleMixin
 from redrsi_serve.runtime.profiling import EngineProfilingMixin
+from redrsi_serve.runtime.slot import EngineIdentity, EngineSlot, EngineState, ResidentEngineSlot
 from redrsi_serve.runtime.workspace import EngineWorkspaceMixin
 
 
@@ -58,6 +60,10 @@ class ResidentSGLangEngine(
 
     peer_hosts: List[str] = []
     decode_host: str = ""
+
+    @cached_property
+    def slot(self) -> ResidentEngineSlot:
+        return ResidentEngineSlot(self)
 
     def __init__(
         self,
@@ -136,6 +142,7 @@ class ResidentSGLangEngine(
         self._vllm_control_enabled = False
         self._vllm_control_token = secrets.token_hex(32)
         self._generation_id = ''
+        self._phase_times: Dict[str, float] = {}
         self._stop_requested = threading.Event()
 
         self.engine_kind = detect_engine_kind(self.source_engine_dir, engine_kind)

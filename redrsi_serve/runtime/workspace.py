@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.agent_session_bench import MultiTurnAgentSessionSuite
@@ -36,6 +37,7 @@ from redrsi_serve.board import (
     introspect_model_and_engine,
 )
 from redrsi_serve.base_optimizations import apply_base_engine_optimizations
+from redrsi_serve.device_observer import runtime_span
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -102,6 +104,17 @@ def cuda_extension_build_plan(accelerator_profile: Optional[Dict[str, Any]]) -> 
         # CUDA arch (NVIDIA). PPU's CUDA-compat layer does not expose one.
         "set_cuda_arch": nvcc_like and bool(str(profile.get("torch_cuda_arch") or "").strip()),
     }
+
+
+@dataclass
+class WorkspaceSnapshot:
+    head: str
+    files: Dict[pathlib.Path, bytes]
+    metadata: Dict[pathlib.Path, Optional[bytes]]
+    launch: Dict[str, Any]
+    env: Dict[str, Any]
+    prefill: Dict[str, Any]
+    decode: Dict[str, Any]
 
 
 class EngineWorkspaceMixin:
@@ -611,9 +624,11 @@ class EngineWorkspaceMixin:
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 1/5] Preparing isolated engine workspace & CLI schema...", flush=True)
         cli_schema = self.prepare_workspace()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Starting weight-resident serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
-        self.start_or_restart_server()
+        with runtime_span(self, "initial_load"):
+            self.start_or_restart_server()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 3/5] Locking frozen golden numerical fidelity reference pack...", flush=True)
-        self._lock_verified_golden_reference()
+        with runtime_span(self, "reference"):
+            self._lock_verified_golden_reference()
         self.refresh_accepted_runtime_launch()
 
         base_ms=base_tok_s=e2e_p50_ms=None
@@ -623,7 +638,9 @@ class EngineWorkspaceMixin:
             # not only the short diagnostic shapes, before measuring it.
             baseline_measurements={}
             def sample(label,call):
-                result=call();baseline_measurements[label]=result
+                with runtime_span(self, label):
+                    result = call()
+                baseline_measurements[label] = result
                 (self.run_dir/'baseline_measurements.json').write_text(json.dumps(baseline_measurements,indent=2))
                 return require_complete_measurement(result,label)
             sample('untimed_warmup',lambda:self._run_speed_subset(self.golden_probe_inputs[:8],concurrency=8,max_tokens_override=32))
@@ -643,9 +660,11 @@ class EngineWorkspaceMixin:
 
         if collect_profile:
             print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 5/5] Capturing hardware kernel hotspots & stage waterfall...", flush=True)
-        prof_data = (self.collect_fast_profile_detailed(full_batch_ms=base_ms) if collect_profile else
-                     {'hotspots':[],'live_python_hotpaths':[],
-                      'scope':'Independent validation: no profiler injected before measured/quality windows'})
+            with runtime_span(self, "refresh_profile"):
+                prof_data = self.collect_fast_profile_detailed(full_batch_ms=base_ms)
+        else:
+            prof_data = {'hotspots':[],'live_python_hotpaths':[],
+                         'scope':'Independent validation: no profiler injected before measured/quality windows'}
         self.profiler_report = prof_data
         hotspots = prof_data["hotspots"]
         eff_tp = getattr(self, "total_accelerators", self.gpu_count * (2 if getattr(self, "decode_host", "") else 1))
@@ -736,14 +755,18 @@ class EngineWorkspaceMixin:
             language_only=bool(self.launch_cfg.get("language_only", True)),
         )
         self._build_deterministic_inputs()
-        self.start_or_restart_server()
-        self._lock_verified_golden_reference()
+        with runtime_span(self, "resume_service"):
+            self.start_or_restart_server()
+        with runtime_span(self, "reference"):
+            self._lock_verified_golden_reference()
         if saved_probe_ms > 0:
             self.best_probe_ms = saved_probe_ms
         else:
-            self.best_probe_ms = self._run_probe_once()["latency_ms"]
+            with runtime_span(self, "fast_probe"):
+                self.best_probe_ms = self._run_probe_once()["latency_ms"]
         self.refresh_accepted_runtime_launch()
-        self.profiler_report = self.collect_fast_profile_detailed()
+        with runtime_span(self, "refresh_profile"):
+            self.profiler_report = self.collect_fast_profile_detailed()
         return cli_schema
 
     def _launch_module_args(self) -> List[str]:
@@ -853,3 +876,123 @@ class EngineWorkspaceMixin:
             self._sync_rel_paths_to_all_peers(self.run_dir, ["csrc_ext"])
         return True, "ok"
 
+    def _snapshot_candidate(self, sources_map) -> WorkspaceSnapshot:
+        paths = [(self.engine_dir / rel).resolve() for rel in sources_map]
+        metadata = [self.engine_dir / name for name in
+                    ("orsi_accepted_launch.json", "orsi_accepted_stage_overrides.json")]
+        files = {p: p.read_bytes() for p in paths if p.is_file()}
+        previous = {p: p.read_bytes() if p.exists() else None for p in metadata}
+        return WorkspaceSnapshot(self.current_git_head(), files, previous, dict(self.launch_cfg),
+                                 dict(self.env_overrides), dict(self.prefill_overrides), dict(self.decode_overrides))
+
+    def _stage_candidate(self, req, sources_map) -> Optional[str]:
+        for rel_p, new_src in sources_map.items():
+            (self.engine_dir / rel_p).resolve().write_text(new_src, encoding="utf-8")
+        if (self.decode_host or self.peer_hosts) and sources_map:
+            self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
+
+        ut_code = (req.unit_test_code or "").strip()
+        ut_is_valid_py = False
+        if ut_code:
+            try:
+                import ast as _ut_ast
+                _ut_ast.parse(ut_code)
+                ut_is_valid_py = True
+            except SyntaxError:
+                ut_is_valid_py = False
+        if ut_is_valid_py and "__dataclass_fields__" not in ut_code and (sources_map or req.cuda_extension is not None):
+            ut_res = subprocess.run(
+                [self.python_bin, "-c", ut_code],
+                cwd=str(self.engine_dir),
+                env=self.build_env(),
+                capture_output=True,
+                text=True,
+                timeout=25,
+                check=False,
+            )
+            if ut_res.returncode != 0:
+                comb_ut = (ut_res.stderr or "") + "\n" + (ut_res.stdout or "")
+                worker_ctx_only = any(
+                    w in comb_ut
+                    for w in (
+                        "runtime_context", "ProcessGroup", "distributed environment", "not initialized",
+                        "torch_npu", "aclError", "NPU", "CUDA", "No CUDA GPUs", "device_count", "triton",
+                    )
+                )
+                if not worker_ctx_only:
+                    return f"Unit test failed:\n{comb_ut.strip()[-420:]}"
+        return None
+
+    def _restore_candidate(self, saved: WorkspaceSnapshot, req, sources_map, committed_candidate) -> None:
+        if committed_candidate:
+            # Preserve the failed candidate for audit without promoting it
+            # on the accepted branch. CAS protects an externally moved HEAD.
+            ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
+            subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
+            subprocess.run(['git','update-ref','HEAD',saved.head,committed_candidate],
+                           cwd=self.engine_dir,check=True,capture_output=True)
+            owned_paths=sorted(set(sources_map)|{p.name for p in saved.metadata})
+            subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
+        for fp, raw_b in saved.files.items():
+            fp.write_bytes(raw_b)
+        for fp, raw_b in saved.metadata.items():
+            if raw_b is None:
+                fp.unlink(missing_ok=True)
+            else:
+                fp.write_bytes(raw_b)
+        if (self.decode_host or self.peer_hosts) and sources_map:
+            with contextlib.suppress(Exception):
+                self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
+        self.launch_cfg = dict(saved.launch)
+        self.env_overrides = dict(saved.env)
+        self.prefill_overrides = dict(saved.prefill)
+        self.decode_overrides = dict(saved.decode)
+
+    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+        # The evaluator owns an isolated worktree. Never absorb bytecode,
+        # compiler caches, logs, or somebody else's staged work into a win.
+        staged = subprocess.run(['git','diff','--cached','--name-only'],cwd=self.engine_dir,
+                                capture_output=True,text=True,check=True)
+        if staged.stdout.strip():
+            raise RuntimeError('Refusing acceptance with pre-existing staged changes')
+        launch_snap = self.engine_dir / "orsi_accepted_launch.json"
+        stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
+        snapshots=[launch_snap,stage_snap]
+        before={p:p.read_bytes() if p.exists() else None for p in snapshots}
+        paths=sorted({e.file_path for e in req.all_edits()}|{p.name for p in snapshots})
+        try:
+            launch_snap.write_text(json.dumps(self.launch_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            # Persist empty overrides too: otherwise clearing the last override
+            # leaves a stale accepted file that re-enables it on cold replay.
+            stage_snap.write_text(
+                json.dumps(
+                    {"prefill": self.prefill_overrides, "decode": self.decode_overrides, "env": self.env_overrides},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(['git','add','--',*paths],cwd=self.engine_dir,check=True,capture_output=True)
+            diff = subprocess.run(['git','diff','--cached','--quiet'],cwd=self.engine_dir,capture_output=True)
+            if diff.returncode not in (0,1):
+                diff.check_returncode()
+            if diff.returncode==1:
+                msg = f"[{req.role}] {req.target_scope} -> {tok_s:.1f} tok/s: {req.hypothesis[:72]}"
+                subprocess.run(['git','commit','-m',msg],cwd=self.engine_dir,capture_output=True,check=True)
+            return self.current_git_head()
+        except Exception:
+            subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
+            for path,content in before.items():
+                if content is None:path.unlink(missing_ok=True)
+                else:path.write_bytes(content)
+            raise
+
+    def current_git_head(self) -> str:
+        if not self.engine_dir.is_dir():
+            return ""
+        try:
+            r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.engine_dir, capture_output=True, text=True)
+            return r.stdout.strip()
+        except OSError:
+            return ""

@@ -1,0 +1,136 @@
+"""Benchmark receipts, accuracy evidence and performance decisions."""
+
+import math
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from redrsi_serve.agent_session_bench import session_score
+from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.governance.benchmark import FullBatchBenchmark, Trial
+from redrsi_serve.governance.contracts import MeasurementReceipt, thaw
+from redrsi_serve.governance.gate import Gate, fallback_verdict, teacher_forced_verdict
+from redrsi_serve.runtime.evaluation import evaluate, evaluate_full_batch
+
+
+def _engine(kind, port):
+    engine = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
+    engine.engine_kind, engine.model_path, engine.port, engine.launch_cfg = kind, "model", port, {}
+    engine._flush_cache = Mock()
+    return engine
+
+
+class EvaluationDecouplingTests(unittest.TestCase):
+    def test_one_whole_batch_and_no_measurement_when_reapplying_policy(self):
+        raw = {"latency_ms": 99.6, "output_tok_s": 123, "error_rate": 0,
+               "worker_observation": {"by_stage": [1, 2]}}
+        run = Mock(return_value=raw)
+        receipt = evaluate_full_batch(run)
+        self.assertEqual(thaw(receipt.metrics), raw)
+        self.assertTrue(Gate(100, 0).decide(receipt).passed)
+        self.assertFalse(Gate(100, 0, 0.5).decide(receipt).passed)
+        run.assert_called_once_with()
+
+    def test_plan_owns_batches_and_consumes_in_declared_order(self):
+        events = []
+
+        class Fixture:
+            def prepare(self):
+                self.groups = iter([("a", "b"), ("c",), ()])
+
+            def plan_trials(self):
+                return [Trial(name) for name in next(self.groups)]
+
+            def consume(self, trial, receipt):
+                events.append((trial.trial_id, receipt.metrics["value"]))
+
+            def finalize(self):
+                return MeasurementReceipt({"n": len(events)})
+
+        def dispatch(trials):
+            events.append(tuple(t.trial_id for t in trials))
+            return [(t.trial_id, MeasurementReceipt({"value": t.trial_id.upper()})) for t in reversed(trials)]
+
+        self.assertEqual(evaluate(Fixture(), dispatch).metrics["n"], 5)
+        self.assertEqual(events, [("a", "b"), ("a", "A"), ("b", "B"), ("c",), ("c", "C")])
+
+    def test_missing_duplicate_and_unrequested_results_cannot_define_a_receipt(self):
+        for ids in ([], ["full", "full"], ["foreign"]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                evaluate(FullBatchBenchmark(), lambda _: [(k, MeasurementReceipt({})) for k in ids])
+        boom = Mock(side_effect=InterruptedError("stop"))
+        with self.assertRaises(InterruptedError):
+            evaluate_full_batch(boom)
+        boom.assert_called_once_with()
+
+    def test_exact_boundary_uses_inverse_latency_not_rounded_gain_or_token_rate(self):
+        for minimum in (0, 0.35, 1.5):
+            threshold = 12921.26 / (1 + minimum / 100)
+            gate = Gate(12921.26, 0, minimum)
+            for ms, passed in ((threshold, True), (math.nextafter(threshold, math.inf), False)):
+                decision = gate.decide(MeasurementReceipt({"latency_ms": ms, "error_rate": 0,
+                                                            "output_tok_s": 1 if passed else 10000}))
+                self.assertEqual(decision.passed, passed)
+        gate = Gate(100, 0)
+        self.assertEqual(gate.decide(MeasurementReceipt({"latency_ms": 10, "error_rate": 0.1})).terminal,
+                         "full_slo_rejected")
+        self.assertEqual(gate.decide(MeasurementReceipt({"latency_ms": 101, "error_rate": 0})).reason,
+                         "Insufficient full-bench speedup (-1.00% < +0.35%, 101ms vs best 100ms)")
+
+    def test_probe_is_diagnostic_and_matched_wave_retains_its_own_boundary(self):
+        gate = Gate(2000, 0.01)
+        self.assertTrue(gate.probe({"latency_ms": 5000, "error_rate": 0.01}).passed)
+        self.assertFalse(gate.probe({"error_rate": 0.011}).passed)
+        self.assertFalse(gate.wave_slo({"error_rate": 0.011}).passed)
+        self.assertTrue(gate.wave_speed({"latency_ms": 101.2}, 100).passed)
+        self.assertEqual(gate.wave_speed({"latency_ms": 102}, 100).reason,
+                         "(-2.00%, wave 102ms vs best 100ms)")
+
+    def test_fixed_and_variable_lengths_errors_and_rounding(self):
+        for mode, timeout in [("offline", 900), ("online", 360)]:
+            e = _engine("vllm", 31415)
+            e.workload_mode, e.speed_output_len = mode, 4
+            inputs = [[1], ([1, 2, 3], 2)]
+            rows = [(4, 11.01, True), (1, 12.45, False)]
+            with patch("redrsi_serve.runtime.evaluation.run_requests", new_callable=AsyncMock,
+                       return_value=(rows, 0.125, {"peak_inflight": 2})) as sender:
+                data = e._run_speed_subset(inputs, 2)
+            e._flush_cache.assert_called_once_with()
+            sender.assert_awaited_once_with(inputs, 2, 4, e.port, "vllm", "model", timeout=timeout)
+            self.assertEqual((data["output_tok_s"], data["total_tok_s"], data["qps"]), (40, 72, 8))
+            self.assertEqual((data["errors"], data["error_rate"], data["requests"]), (1, 0.5, 2))
+            self.assertEqual((data["e2e_p50_ms"], data["e2e_p95_ms"]), (round(12.45, 1),) * 2)
+
+    def test_agent_session_keeps_p90_score_separate_from_wall_throughput(self):
+        e = _engine("vllm", 123)
+        e.agent_session_suite = Mock()
+        e.agent_session_suite.run_full_suite.return_value = {
+            "latency_ms": 250, "output_tok_s": session_score(500, 250), "wall_output_tok_s": 100, "error_rate": 0}
+        receipt = evaluate_full_batch(e._run_speed_once)
+        e.agent_session_suite.run_full_suite.assert_called_once_with(port=123, model_id="model")
+        self.assertEqual(receipt.metrics["output_tok_s"], 2000)
+        self.assertEqual(receipt.metrics["wall_output_tok_s"], 100)
+        self.assertEqual(e.latest_agent_session_breakdown, thaw(receipt.metrics))
+        self.assertTrue(Gate(260, 0).decide(receipt).passed)
+
+    def test_numeric_limits_inclusive_and_no_downgrade_of_frozen_evidence(self):
+        thresholds = (0.025, 0.095, 0.025)
+        self.assertTrue(teacher_forced_verdict(thresholds, *thresholds).passed)
+        for idx in range(3):
+            worse = list(thresholds)
+            worse[idx] = math.nextafter(worse[idx], math.inf)
+            self.assertFalse(teacher_forced_verdict(worse, *thresholds).passed)
+        self.assertTrue(fallback_verdict(.08, .35).passed)
+        self.assertFalse(fallback_verdict(.081, .35).passed)
+        self.assertFalse(fallback_verdict(.08, .349).passed)
+        e = _engine("sglang", 0)
+        e.golden_acc_inputs = [([0], 2)]
+        e.golden_acc_tokens, e.golden_acc_bytes, e.golden_tf_lps = [[1, 2]], b"x|1,2", [[-1, -1]]
+        e._infer_one = Mock(return_value={"output_ids": [1, 2], "output_logprobs": [-1, -1], "text": "x"})
+        e._query_teacher_forced_logprobs = Mock(return_value=None)
+        self.assertEqual(e._run_golden_accuracy()[:2], (True, "byte_exact"))
+        e._infer_one.return_value["output_ids"] = [1, 3]
+        self.assertEqual(e._run_golden_accuracy(allow_bf16_ulp=False)[:2],
+                         (False, "Strict byte-exact mismatch on Golden #0 pos 1: 3 != 2"))
+        e._query_teacher_forced_logprobs.assert_not_called()
+        self.assertIn("unavailable", e._run_golden_accuracy()[1])
+        e._query_teacher_forced_logprobs.assert_called_once_with(concurrency=1)

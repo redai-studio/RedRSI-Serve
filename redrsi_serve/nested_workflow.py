@@ -272,11 +272,13 @@ class ParallelNestedWorkflowRunner:
         sys_p: str,
         user_p: str,
         *,
+        stage: str = "unattributed",
         temperature: float = 0.3,
         timeout: float = 210.0,
         max_tokens: int = 4096,
         reasoning_effort: str = "medium",
     ) -> Tuple[Dict[str, Any], float, float]:
+        start = time.monotonic()
         try:
             return self.llm.chat_json_with_stats(
                 sys_p,
@@ -290,6 +292,12 @@ class ParallelNestedWorkflowRunner:
             )
         except TypeError:
             return self.llm.chat_json_with_stats(sys_p, user_p, temperature=temperature, timeout=timeout)
+        finally:
+            metrics = getattr(self.llm, "last_call_metrics", None)
+            if isinstance(metrics, dict) and metrics:
+                self.board.observe_counts(f"llm_stage:{stage}", **metrics)
+            else:
+                self.board.observe_counts(f"llm_stage:{stage}", logical_calls=1, wall_sec=time.monotonic() - start)
 
     def _validate_candidate_on_cpu(
         self,
@@ -379,6 +387,9 @@ class ParallelNestedWorkflowRunner:
         r_dir = self.board.run_dir / "nested_workflows" / self.agent_id / f"round_{self.round_num:03d}"
         r_dir.mkdir(parents=True, exist_ok=True)
         claimed_scope: Optional[str] = None
+        start = time.monotonic()
+        outcome = ""
+        self.board.observe_counts("agent_rounds", started=1)
 
         try:
             # =================================================================
@@ -619,11 +630,12 @@ class ParallelNestedWorkflowRunner:
                     f"{eng_only_note}"
                 )
                 obj, dt_s, tps = self._call_llm(
-                    sys_pr, inv_user, temperature=0.25, timeout=120.0, max_tokens=2048, reasoning_effort="low"
+                    sys_pr, inv_user, stage="investigate", temperature=0.25, timeout=120.0, max_tokens=2048, reasoning_effort="low"
                 )
                 last_llm_tps[0] = tps
                 last_think_s[0] = dt_s
-                return obj, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
+                stats = getattr(self.llm, "last_call_metrics", None)
+                return obj, stats if isinstance(stats, dict) else {}
 
             investigator = NativeReActInvestigator(_inv_step_runner)
             inv_budget = InvestigationBudget(
@@ -640,6 +652,9 @@ class ParallelNestedWorkflowRunner:
                 budget=inv_budget,
                 out_dir=r_dir / "investigate",
             )
+            self.board.observe_counts("investigations", completed=1, steps=inv_report["steps_used"],
+                                      wall_sec=inv_report["wall_sec"], **{"stop_" + inv_report["stop_reason"]: 1})
+            self.board.observe_counts("investigation_tools", **inv_report["tool_metrics"])
             if stop_ev.is_set():
                 return
 
@@ -670,6 +685,7 @@ class ParallelNestedWorkflowRunner:
 
             launch_impl = launch_implementation_from_investigation(inv_report.get("decision"), acl_info)
             if launch_impl is not None and not self.board.engine_internal_only:
+                self.board.observe_counts("agent_rounds", direct_launch=1)
                 analyze_out = {**launch_impl, "execution_path": "schema_known_launch_from_investigation"}
                 imp_out = launch_impl
                 dt_i, tps_i = 0.0, last_llm_tps[0]
@@ -733,6 +749,7 @@ class ParallelNestedWorkflowRunner:
                 imp_out, dt_i, tps_i = self._call_llm(
                     imp_sys,
                     fused_user,
+                    stage="fused",
                     temperature=float(wf_cfg["impl_temperature"]),
                     timeout=210.0,
                     max_tokens=8192,
@@ -774,7 +791,7 @@ class ParallelNestedWorkflowRunner:
                     '"fleet_actions": []}'
                 )
                 analyze_out, dt_a, tps_a = self._call_llm(
-                    analyze_sys, analyze_user, temperature=0.25, timeout=210.0, max_tokens=3584, reasoning_effort="medium"
+                    analyze_sys, analyze_user, stage="analyze", temperature=0.25, timeout=210.0, max_tokens=3584, reasoning_effort="medium"
                 )
                 last_llm_tps[0], last_think_s[0] = tps_a, dt_a
                 (r_dir / "analyze_output.json").write_text(json.dumps(analyze_out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -840,7 +857,7 @@ class ParallelNestedWorkflowRunner:
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
-                    imp_sys, imp_user, temperature=float(wf_cfg["impl_temperature"]), timeout=240.0, max_tokens=8192, reasoning_effort="medium"
+                    imp_sys, imp_user, stage="implement", temperature=float(wf_cfg["impl_temperature"]), timeout=240.0, max_tokens=8192, reasoning_effort="medium"
                 )
                 (r_dir / "implement_output.json").write_text(json.dumps(imp_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -872,6 +889,7 @@ class ParallelNestedWorkflowRunner:
                     )
                     self.board.update_agent_status(self.agent_id, self.role, "needs_evidence", self.last_feedback[:150])
                     (r_dir / "abstained.json").write_text(json.dumps({"reason":self.last_feedback,"proposal":imp_out},ensure_ascii=False))
+                    outcome = "abstained"
                     return
 
                 # Allow coordinator pure fleet rebalance if it intentionally emitted only fleet_actions
@@ -886,6 +904,7 @@ class ParallelNestedWorkflowRunner:
                     and not req.cuda_extension
                 ):
                     self.last_feedback = f"Executed fleet autoscaling: {fleet_notes}."
+                    outcome = "rebalanced"
                     self.board.update_agent_status(
                         self.agent_id, self.role, "fleet_rebalanced", "; ".join(fleet_notes)[:100], "fleet_autoscaler", llm_tok_s=tps_i, think_sec=dt_i
                     )
@@ -893,11 +912,15 @@ class ParallelNestedWorkflowRunner:
 
                 ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info)
                 if ok_cpu:
+                    if repair_idx:
+                        self.board.observe_counts("agent_rounds", repaired=1)
                     break
+                self.board.observe_counts("agent_rounds", preflight_errors=1)
                 if self.evolver is not None:
                     self.evolver.record_preflight_block(self.agent_id, self.role, cpu_err)
                     self.board.workflow_evolution = self.evolver.summary_dict()
                 if repair_idx >= max_repairs:
+                    outcome = "preflight_blocked"
                     self.last_feedback = f"CPU Preflight rejected after {max_repairs} repair attempts: {cpu_err[:320]}"
                     self.board.update_agent_status(
                         self.agent_id, self.role, "4/6_preflight_blocked", cpu_err[:90], req.target_scope
@@ -924,7 +947,7 @@ class ParallelNestedWorkflowRunner:
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
                 imp_out, dt_i, tps_i = self._call_llm(
-                    imp_sys, repair_prompt, temperature=0.2, timeout=210.0, max_tokens=4096, reasoning_effort="medium"
+                    imp_sys, repair_prompt, stage="repair", temperature=0.2, timeout=210.0, max_tokens=4096, reasoning_effort="medium"
                 )
                 (r_dir / f"implement_repair_{repair_idx}.json").write_text(
                     json.dumps(imp_out, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -932,6 +955,7 @@ class ParallelNestedWorkflowRunner:
 
             assert req is not None
             if not self.board.try_claim(self.agent_id, self.role, req.target_scope, req.hypothesis):
+                outcome = "claim_conflict"
                 self.last_feedback = f"Target `{req.target_scope}` is currently claimed in-flight by a parallel workflow; choose an orthogonal target."
                 time.sleep(1.0)
                 return
@@ -953,10 +977,12 @@ class ParallelNestedWorkflowRunner:
                 hot_plugged=self.hot_plugged,
             )
             fut = self.scheduler.submit(req)
+            self.board.observe_counts("agent_rounds", submitted=1)
             # Observation timeouts must not abandon an executing GPU request and submit a competing one.
             while True:
                 try:
                     rec: AttemptRecord = fut.result(timeout=5.0)
+                    outcome = "decided"
                     break
                 except concurrent.futures.TimeoutError:
                     if stop_ev.is_set() and fut.cancel():
@@ -1033,3 +1059,7 @@ class ParallelNestedWorkflowRunner:
         finally:
             if claimed_scope:
                 self.board.release_claim(self.agent_id, claimed_scope)
+            terminal = outcome or ("interrupted" if stop_ev.is_set() else "error")
+            elapsed = time.monotonic() - start
+            self.board.observe_counts("agent_rounds", ended=1, wall_sec=elapsed, **{terminal: 1})
+            self.board.observe_counts(f"agent:{self.agent_id}", ended=1, wall_sec=elapsed, **{terminal: 1})

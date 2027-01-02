@@ -362,6 +362,8 @@ class NativeReActInvestigator:
         allowed_steps = budget.soft_steps
         allowed_sec = budget.soft_sec
         seen_digests = set()
+        tool_metrics = {"calls": 0, "failures": 0, "novel": 0, "repeated": 0,
+                        "source_calls": 0, "source_failures": 0, "source_sec": 0.0}
         zero_info_streak = 0
         new_info_since_ext = 0
         steps_trace: List[Dict[str, Any]] = []
@@ -453,13 +455,22 @@ class NativeReActInvestigator:
             call_sig = hashlib.sha256(
                 f"{tool_name}:{json.dumps(tool_args, sort_keys=True, ensure_ascii=False)}".encode("utf-8")
             ).hexdigest()[:16]
+            tool_start = time.monotonic()
             tool_out, has_evidence = toolbox.execute_tool(tool_name, tool_args)
+            tool_metrics["calls"] += 1
+            tool_metrics["failures"] += int(not tool_out.get("ok"))
+            if tool_name in ("search_codebase", "read_file_range"):
+                tool_metrics["source_calls"] += 1
+                tool_metrics["source_failures"] += int(not tool_out.get("ok"))
+                tool_metrics["source_sec"] += time.monotonic() - tool_start
             res_sig = hashlib.sha256(
                 json.dumps(tool_out, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
             combined_sig = f"{call_sig}:{res_sig}"
 
             is_novel = bool(has_evidence and combined_sig not in seen_digests)
+            tool_metrics["novel"] += int(is_novel)
+            tool_metrics["repeated"] += int(combined_sig in seen_digests)
             seen_digests.add(combined_sig)
             if is_novel:
                 zero_info_streak = 0
@@ -501,6 +512,7 @@ class NativeReActInvestigator:
             "allowed_steps_final": allowed_steps,
             "wall_sec": wall_s,
             "usage": usage_total,
+            "tool_metrics": tool_metrics,
             "decision": final_decision,
             "steps_trace": steps_trace,
         }

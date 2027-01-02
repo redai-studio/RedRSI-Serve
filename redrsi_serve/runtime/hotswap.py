@@ -13,18 +13,17 @@ import math
 import os
 import pathlib
 import random
-import re
 import secrets
 import shlex
 import shutil
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.agent_session_bench import MultiTurnAgentSessionSuite
@@ -35,6 +34,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.device_observer import runtime_span
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -45,7 +45,9 @@ from redrsi_serve.engine_taxonomy import (
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
 )
-from redrsi_serve.measurement import require_complete_measurement
+from redrsi_serve.governance.contracts import GateVerdict, MeasurementReceipt, thaw
+from redrsi_serve.governance.gate import Gate
+from redrsi_serve.runtime.evaluation import evaluate_full_batch
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
@@ -69,8 +71,24 @@ from redrsi_serve.runtime.hardware import (
     detect_engine_kind,
     prefer_runtime_cuda_evidence,
 )
+from redrsi_serve.runtime.slot import SlotUpdate
+from redrsi_serve.runtime.workspace import WorkspaceSnapshot
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
+
+
+@dataclass(eq=False)
+class CandidateTransaction:
+    """Single-slot staging handle. Only a successful publish changes accepted state."""
+    update: SlotUpdate
+    saved: WorkspaceSnapshot
+    started: float
+    receipt: Optional[MeasurementReceipt] = None
+    verdict: Optional[GateVerdict] = None
+    telemetry: Optional[Dict[str, Any]] = None
+    result: Optional[Dict[str, Any]] = None
+    committed_candidate: str = ""
+    hot_commit_attempted: bool = False
 
 
 class EngineHotSwapMixin:
@@ -245,6 +263,7 @@ class EngineHotSwapMixin:
         if not self._hook_supported:
             return
         ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
+        self.slot.observe_sglang(ok, info)
         if ok:
             self.accepted_runtime_launch = info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch") or {}}
             self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
@@ -277,13 +296,34 @@ class EngineHotSwapMixin:
             callback(name)
 
     def apply_verify_and_commit_or_revert(self, req, candidate_sources, current_best_ms, min_gain_pct=0.35):
-        self._phase_name = ""
-        self._phase_times = {}
-        self._eval_phase("prepare")
+        previous = getattr(self, "_active_candidate", None)
         try:
-            result = self._apply_verify_and_commit_or_revert(req, candidate_sources, current_best_ms, min_gain_pct)
+            return self._apply_verify_and_commit_or_revert(req, candidate_sources, current_best_ms, min_gain_pct)
         finally:
-            self._eval_phase("")
+            # A process-level interruption can bypass the ordinary Exception handlers.
+            if previous is None and getattr(self, "_active_candidate", None) is not None:
+                self._active_candidate = None
+                self._finish_phases(None)
+
+    def _require_active(self, tx):
+        if tx is None or getattr(self, "_active_candidate", None) is not tx:
+            raise RuntimeError("Candidate does not own this slot")
+
+    def _finish_phases(self, result):
+        self._eval_phase("")
+        timeline = getattr(self, "device_timeline", None)
+        if timeline is not None:
+            # A failed commit can still follow a complete matched measurement.
+            terminal = (result or {}).get("measurement_terminal")
+            timeline.finish_candidate((result or {}).get("accepted") or
+                                      terminal in ("performance_rejected", "commit_failed") or
+                                      (terminal == "interrupted" and result.get("after_ms") is not None))
+
+    def _finish_candidate(self, tx, result):
+        self._active_candidate = None
+        tx.result = result
+        self._finish_phases(result)
+        req = tx.update.request
         telemetry = result.setdefault("eval_telemetry", {})
         telemetry["declared_eval_tier"] = getattr(req, "declared_eval_tier", "") or ""
         telemetry["resolved_eval_tier"] = getattr(req, "resolved_eval_tier", "") or ""
@@ -292,255 +332,133 @@ class EngineHotSwapMixin:
         telemetry["recovery_required"] = bool(self._server_dirty)
         return result
 
-    def _apply_verify_and_commit_or_revert(
-        self,
-        req: PatchRequest,
-        candidate_sources: Optional[Dict[str, str]],
-        current_best_ms: float,
-        min_gain_pct: float = 0.35,
-    ) -> Dict[str, Any]:
-        """Transactional numerical screening and matched full-workload confirmation."""
-        t0 = time.monotonic()
-        sources_map: Dict[str, str] = dict(candidate_sources or {})
-        orig_launch = dict(self.launch_cfg)
-        orig_env = dict(self.env_overrides)
-        orig_p_over = dict(self.prefill_overrides)
-        orig_d_over = dict(self.decode_overrides)
-        orig_files_bytes: Dict[pathlib.Path, bytes] = {}
-        for rel_p in sources_map:
-            fp = (self.engine_dir / rel_p).resolve()
-            if fp.is_file():
-                orig_files_bytes[fp] = fp.read_bytes()
-        metadata_paths = [self.engine_dir/name for name in
-                          ('orsi_accepted_launch.json','orsi_accepted_stage_overrides.json')]
-        metadata_before = {p:p.read_bytes() if p.exists() else None for p in metadata_paths}
-        previous_commit = self.current_git_head()
-        committed_candidate = ''
-        hot_commit_attempted = False
+    def _restore(self, tx, *, dirty=None, revert_hook=True):
+        self._eval_phase("rollback")
+        self._restore_candidate(tx.saved, tx.update.request, tx.update.sources, tx.committed_candidate)
+        self.slot.rollback(dirty=tx.update.restart if dirty is None else dirty, revert_hook=revert_hook)
 
-        hot_capable_keys = HOT_SCHED_KEYS | HOT_GRAPH_SCHED_KEYS
-        all_launch_keys = (
-            set(req.launch_updates or {})
-            | set(getattr(req, "prefill_launch_updates", None) or {})
-            | set(getattr(req, "decode_launch_updates", None) or {})
-        )
-        env_upd = dict(getattr(req, "env_updates", None) or {})
-        needs_structural_restart = self.requires_structural_reload(req, candidate_sources=sources_map)
-        needs_sched_graph_recapture = (
-            self._needs_decode_graph_recapture(req, candidate_sources=sources_map)
-            if not sources_map
-            else any(k in HOT_GRAPH_SCHED_KEYS for k in all_launch_keys)
-        )
+    def rollback(self, tx: CandidateTransaction):
+        """Discard a prepared or locally verified candidate without publishing it."""
+        self._require_active(tx)
+        try:
+            self._restore(tx)
+        except Exception as exc:
+            return self._failed_candidate(tx, exc)
+        result = {
+            "accepted": False, "apply_mode": tx.update.mode, "measurement_terminal": "interrupted",
+            "reject_reason": "Candidate discarded before publication",
+            "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
+        }
+        if tx.receipt is not None:
+            result.update(after_ms=tx.receipt.metrics["latency_ms"], after_tok_s=tx.receipt.metrics["output_tok_s"],
+                          byte_exact_passed=True, unit_test_passed=True, eval_telemetry=tx.telemetry)
+        return self._finish_candidate(tx, result)
 
-        if needs_structural_restart:
-            apply_mode = "structural_reload"
-        elif req.cuda_extension is not None:
-            apply_mode = "hot_cuda_cpp"
-        elif sources_map:
-            apply_mode = "hot_code"
-        else:
-            apply_mode = "hot_sched"
+    def prepare(self, req: PatchRequest, candidate_sources) -> CandidateTransaction:
+        """Stage and apply one candidate. A failed preparation returns a closed handle."""
+        if getattr(self, "_active_candidate", None) is not None:
+            raise RuntimeError("Slot already has a candidate")
+        self._phase_name = ""
+        self._phase_times = {}
+        self._eval_phase("prepare")
+        try:
+            started = time.monotonic()
+            sources = dict(candidate_sources or {})
+            saved = self._snapshot_candidate(sources)
+            update = self.slot.plan(req, sources)
+        except BaseException:
+            self._finish_phases(None)
+            raise
 
-        def _rollback_all(mark_server_dirty: bool = False, revert_hook: bool = True) -> None:
-            self._eval_phase("rollback")
-            if committed_candidate:
-                # Preserve the failed candidate for audit without promoting it
-                # on the accepted branch. CAS protects an externally moved HEAD.
-                ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
-                subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
-                subprocess.run(['git','update-ref','HEAD',previous_commit,committed_candidate],
-                               cwd=self.engine_dir,check=True,capture_output=True)
-                owned_paths=sorted(set(sources_map)|{p.name for p in metadata_paths})
-                subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
-            for fp, raw_b in orig_files_bytes.items():
-                fp.write_bytes(raw_b)
-            for fp, raw_b in metadata_before.items():
-                if raw_b is None:
-                    fp.unlink(missing_ok=True)
-                else:
-                    fp.write_bytes(raw_b)
-            if (self.decode_host or self.peer_hosts) and sources_map:
-                with contextlib.suppress(Exception):
-                    self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
-            self.launch_cfg = dict(orig_launch)
-            self.env_overrides = dict(orig_env)
-            self.prefill_overrides = dict(orig_p_over)
-            self.decode_overrides = dict(orig_d_over)
-            if mark_server_dirty:
-                self._server_dirty = True
-            elif revert_hook and self._has_hot_code_channel():
-                ok_rev, _ = self._send_hook_cmd({"action": "revert"}, timeout=120.0)
-                if not ok_rev:
-                    self._server_dirty = True
-
+        tx = self._active_candidate = CandidateTransaction(update, saved, started)
         prior_recovery_sec = 0.0
         try:
             self._eval_phase("apply_files_and_unit_test")
+            error = self._stage_candidate(req, sources)
+            if error:
+                self._restore(tx, dirty=self._server_dirty, revert_hook=False)
+                self._finish_candidate(tx, {
+                    "accepted": False, "apply_mode": "unit_test_reject",
+                    "unit_test_passed": False, "byte_exact_passed": False,
+                    "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": error,
+                })
+                return tx
 
-            for rel_p, new_src in sources_map.items():
-                (self.engine_dir / rel_p).resolve().write_text(new_src, encoding="utf-8")
-            if (self.decode_host or self.peer_hosts) and sources_map:
-                self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
-
-            ut_code = (req.unit_test_code or "").strip()
-            ut_is_valid_py = False
-            if ut_code:
-                try:
-                    import ast as _ut_ast
-                    _ut_ast.parse(ut_code)
-                    ut_is_valid_py = True
-                except SyntaxError:
-                    ut_is_valid_py = False
-            if ut_is_valid_py and "__dataclass_fields__" not in ut_code and (sources_map or req.cuda_extension is not None):
-                ut_res = subprocess.run(
-                    [self.python_bin, "-c", ut_code],
-                    cwd=str(self.engine_dir),
-                    env=self.build_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                    check=False,
-                )
-                if ut_res.returncode != 0:
-                    comb_ut = (ut_res.stderr or "") + "\n" + (ut_res.stdout or "")
-                    worker_ctx_only = any(
-                        w in comb_ut
-                        for w in (
-                            "runtime_context", "ProcessGroup", "distributed environment", "not initialized",
-                            "torch_npu", "aclError", "NPU", "CUDA", "No CUDA GPUs", "device_count", "triton",
-                        )
-                    )
-                    if not worker_ctx_only:
-                        _rollback_all(mark_server_dirty=self._server_dirty, revert_hook=False)
-                        return {
-                            "accepted": False,
-                            "apply_mode": "unit_test_reject",
-                            "unit_test_passed": False,
-                            "byte_exact_passed": False,
-                            "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                            "reject_reason": f"Unit test failed:\n{comb_ut.strip()[-420:]}",
-                        }
-
-            if self._server_dirty and not needs_structural_restart:
+            if self._server_dirty and not update.restart:
                 rec_t0 = time.monotonic()
                 self._eval_phase("recover_accepted_service")
-                self.start_or_restart_server()
+                self.slot.recover()
                 prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
-                t0 = time.monotonic()  # Do not charge previous crash recovery onto current candidate!
+                tx.started = time.monotonic()  # Recovery belongs to the previous candidate.
 
-            for lk, lv in (req.launch_updates or {}).items():
-                if lv is None:
-                    self.launch_cfg.pop(lk, None)
-                else:
-                    self.launch_cfg[lk] = lv
-            for lk, lv in (getattr(req, "prefill_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.prefill_overrides.pop(lk, None)
-                else:
-                    self.prefill_overrides[lk] = lv
-            for lk, lv in (getattr(req, "decode_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.decode_overrides.pop(lk, None)
-                else:
-                    self.decode_overrides[lk] = lv
-            for ek, ev in env_upd.items():
-                if ev is None:
-                    self.env_overrides.pop(str(ek), None)
-                else:
-                    self.env_overrides[str(ek)] = str(ev)
+            failure = self.slot.apply(update, saved.files)
+            if failure:
+                self._restore(tx, dirty=failure.recovery_required, revert_hook=not failure.server_untouched)
+                result = {
+                    "measurement_terminal": "apply_failed", "accepted": False, "apply_mode": update.mode,
+                    "unit_test_passed": True, "byte_exact_passed": False,
+                    "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": failure.reason,
+                }
+                if failure.server_untouched is not None:
+                    result["eval_telemetry"] = {"prior_recovery_sec": prior_recovery_sec,
+                                                "server_untouched": failure.server_untouched}
+                self._finish_candidate(tx, result)
+        except Exception as exc:
+            self._failed_candidate(tx, exc)
+        return tx
 
-            self._eval_phase("cold_restart" if needs_structural_restart else "hot_apply")
-            graph_stages=[]
-            if needs_structural_restart:
-                self.start_or_restart_server()
-                rebound_syms: List[str] = []
-            else:
-                rebound_syms = []
-                p_upd = dict(getattr(req, "prefill_launch_updates", None) or {})
-                d_upd = dict(getattr(req, "decode_launch_updates", None) or {})
-                if req.launch_updates or p_upd or d_upd:
-                    ok_s, info_s = self._send_hook_cmd(
-                        {
-                            "action": "hot_sched",
-                            "updates": req.launch_updates or {},
-                            "prefill_updates": p_upd,
-                            "decode_updates": d_upd,
-                            "recapture_decode_graph": needs_sched_graph_recapture and not sources_map,
-                        },
-                        timeout=90.0,
-                    )
-                    if not ok_s:
-                        err_s = str(info_s.get("error") or "")
-                        if ("above boot-allocated symmetric multicast buffer" in err_s or "re-allocating symmetric" in err_s) and not self.weight_resident_only:
-                            apply_mode = "structural_reload"
-                            self._eval_phase("cold_restart")
-                            self.start_or_restart_server()
-                        else:
-                            _rollback_all(mark_server_dirty=True)
-                            return {
-                                "accepted": False,
-                                "apply_mode": apply_mode,
-                                "unit_test_passed": True,
-                                "byte_exact_passed": False,
-                                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                                "reject_reason": f"Hot sched update failed: {err_s}",
-                            }
-                if sources_map:
-                    modules_list = [
-                        {"module_name": self._file_to_module_name(rel_p), "new_source": new_src,
-                         "original_source": orig_files_bytes[(self.engine_dir / rel_p).resolve()].decode("utf-8")}
-                        for rel_p, new_src in sources_map.items()
-                    ]
-                    ok_c, info_c = self._send_hook_cmd(
-                        {
-                            "action": "hot_code",
-                            "modules": modules_list,
-                            "recapture_decode_graph": self._needs_decode_graph_recapture(req) or needs_sched_graph_recapture,
-                        },
-                        timeout=120.0,
-                    )
-                    if not ok_c:
-                        if info_c.get("needs_cold_restart") and info_c.get("server_untouched") and not self.weight_resident_only:
-                            needs_structural_restart = True
-                            apply_mode = "structural_reload"
-                            self._eval_phase("cold_restart")
-                            self.start_or_restart_server()
-                            rebound_syms = []
-                            graph_stages = []
-                        else:
-                            untouched = bool(info_c.get("server_untouched"))
-                            rec_req = bool(info_c.get("recovery_required", not untouched))
-                            _rollback_all(mark_server_dirty=rec_req, revert_hook=(not untouched and not rec_req))
-                            tb_hint = str(info_c.get("traceback") or "")[-300:].strip()
-                            return {
-                                "accepted": False,
-                                "apply_mode": apply_mode,
-                                "unit_test_passed": True,
-                                "byte_exact_passed": False,
-                                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                                "reject_reason": f"Hot code swap failed: {info_c.get('error')} {tb_hint}".strip(),
-                                "eval_telemetry": {"prior_recovery_sec": prior_recovery_sec, "server_untouched": untouched},
-                            }
-                    else:
-                        rebound_syms = list(info_c.get("rebound_symbols") or [])
-                        graph_stages = info_c.get('graph_stages_recaptured') or []
+    def verify(self, tx: CandidateTransaction, current_best_ms: float,
+               min_gain_pct: float = 0.35) -> Optional[GateVerdict]:
+        """Leave a pass staged. Execution errors close the transaction without a gate verdict."""
+        self._require_active(tx)
+        if tx.verdict is not None:
+            raise RuntimeError("Candidate was already verified")
+        self._apply_verify_and_commit_or_revert(tx.update.request, tx.update.sources, current_best_ms,
+                                                min_gain_pct, prepared=tx)
+        return tx.verdict
 
+    def _reject(self, tx, verdict, telemetry):
+        self._restore(tx)
+        elapsed = time.monotonic() - tx.started
+        # The historical diagnostics include time spent reverting the rejected update.
+        if verdict.terminal == "dead_branch_rejected":
+            reason = f"Dead-branch fast reject ({round(elapsed, 1)}s): {verdict.reason}"
+            verdict = GateVerdict(False, reason, verdict.terminal)
+        elif verdict.terminal == "wave_rejected" and "best_wave_ms" in telemetry:
+            reason = f"MatchedWave Rung-1 screen rejected in {round(elapsed, 1)}s {verdict.reason}"
+            verdict = GateVerdict(False, reason, verdict.terminal)
+        tx.verdict = verdict
+        result = {
+            "measurement_terminal": verdict.terminal, "accepted": False, "apply_mode": tx.update.mode,
+            "unit_test_passed": True, "byte_exact_passed": verdict.terminal != "accuracy_rejected",
+            "gpu_eval_sec": round(elapsed, 2), "reject_reason": verdict.reason,
+            "eval_telemetry": telemetry,
+        }
+        if verdict.terminal == "performance_rejected":
+            result.update(after_ms=tx.receipt.metrics["latency_ms"], after_tok_s=tx.receipt.metrics["output_tok_s"])
+        return self._finish_candidate(tx, result)
+
+    def _apply_verify_and_commit_or_revert(
+        self, req: PatchRequest, candidate_sources: Optional[Dict[str, str]],
+        current_best_ms: float, min_gain_pct: float = 0.35, *, prepared=None,
+    ):
+        """Run the same checks for staged and immediate publication."""
+        tx = prepared if prepared is not None else self.prepare(req, candidate_sources)
+        if tx.result is not None:
+            return tx.result
+        update = tx.update
+        sources_map, all_launch_keys = update.sources, update.launch_keys
+        needs_structural_restart, apply_mode = update.restart, update.mode
+        rebound_syms, graph_stages = update.rebound_symbols, update.graph_stages
+        try:
             self._eval_phase("accuracy")
             # Step 3: Parallel fixed-reference accuracy gate.
             acc_ok, acc_reason, _, _ = self._run_golden_accuracy(
                 record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(req)
             )
             if not acc_ok:
-                _rollback_all(mark_server_dirty=needs_structural_restart)
-                return {
-                    "accepted": False,
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": False,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"Lossless accuracy gate failed: {acc_reason}",
-                    "eval_telemetry": {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms},
-                }
+                verdict = GateVerdict(False, f"Lossless accuracy gate failed: {acc_reason}", "accuracy_rejected")
+                return self._reject(tx, verdict, {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms})
 
             # Step 3B: Untimed JIT Warmup (<1s) whenever source/C++ code was swapped so Triton/CuTe/Inductor
             #          PTX->SASS compilation is NEVER charged against the 2.5s FastProbe window!
@@ -613,33 +531,17 @@ class EngineHotSwapMixin:
                     })
                 return tel
 
-            if probe_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
-                tel = _gather_eval_telemetry()
-                _rollback_all(mark_server_dirty=needs_structural_restart)
-                return {
-                    "accepted": False,
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": True,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"SLO error in FastProbe: error_rate={probe_res['error_rate']} > 0",
-                    "eval_telemetry": tel,
-                }
+            gate = Gate(current_best_ms, float(self.slo_contract["max_error_rate"]), min_gain_pct)
+            probe_verdict = gate.probe(probe_res)
+            if not probe_verdict.passed:
+                return self._reject(tx, probe_verdict, _gather_eval_telemetry())
 
             # Gate 4B: Instant Dead-Branch Reject (<4s) if ALL rebound symbols executed 0 times!
             if sources_map and self._has_hot_code_channel():
                 pre_tel = _gather_eval_telemetry()
                 if pre_tel.get("dead_code_warning"):
-                    _rollback_all(mark_server_dirty=needs_structural_restart)
-                    return {
-                        "accepted": False,
-                        "apply_mode": apply_mode,
-                        "unit_test_passed": True,
-                        "byte_exact_passed": True,
-                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                        "reject_reason": f"Dead-branch fast reject ({round(time.monotonic()-t0,1)}s): {pre_tel['dead_code_warning']}",
-                        "eval_telemetry": pre_tel,
-                    }
+                    verdict = GateVerdict(False, pre_tel["dead_code_warning"], "dead_branch_rejected")
+                    return self._reject(tx, verdict, pre_tel)
 
             # Gate 4C: Matched-Wave Rung-1 Screen (~3-8s) BEFORE expensive cold-restart full_workload_warmup!
             wave_res: Optional[Dict[str, float]] = None
@@ -665,37 +567,17 @@ class EngineHotSwapMixin:
                     self._run_matched_wave_screen()
                 self._eval_phase("matched_wave_screen")
                 wave_res = self._run_matched_wave_screen()
-                if wave_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
+                wave_slo = gate.wave_slo(wave_res)
+                if not wave_slo.passed:
                     tel = _gather_eval_telemetry()
                     tel["wave_ms"] = wave_res["latency_ms"]
-                    _rollback_all(mark_server_dirty=needs_structural_restart)
-                    return {
-                        "accepted": False,
-                        "apply_mode": apply_mode,
-                        "unit_test_passed": True,
-                        "byte_exact_passed": True,
-                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                        "reject_reason": f"SLO error in MatchedWave screen: error_rate={wave_res['error_rate']} > 0",
-                        "eval_telemetry": tel,
-                    }
-                if wave_res["latency_ms"] > best_wave * 1.012:
+                    return self._reject(tx, wave_slo, tel)
+                wave_speed = gate.wave_speed(wave_res, best_wave)
+                if not wave_speed.passed:
                     tel = _gather_eval_telemetry()
                     tel["wave_ms"] = wave_res["latency_ms"]
                     tel["best_wave_ms"] = best_wave
-                    w_delta = ((best_wave - wave_res["latency_ms"]) / best_wave) * 100.0
-                    _rollback_all(mark_server_dirty=needs_structural_restart)
-                    return {
-                        "accepted": False,
-                        "apply_mode": apply_mode,
-                        "unit_test_passed": True,
-                        "byte_exact_passed": True,
-                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                        "reject_reason": (
-                            f"MatchedWave Rung-1 screen rejected in {round(time.monotonic()-t0,1)}s "
-                            f"({w_delta:+.2f}%, wave {wave_res['latency_ms']}ms vs best {best_wave}ms)"
-                        ),
-                        "eval_telemetry": tel,
-                    }
+                    return self._reject(tx, wave_speed, tel)
 
             if needs_structural_restart and wave_res is None and getattr(self, "golden_speed_inputs", None):
                 # Fast 16-token micro-warmup (~2-3s) instead of repeating a 30-60s full benchmark warmup!
@@ -709,148 +591,89 @@ class EngineHotSwapMixin:
                 )
 
             self._eval_phase("full_benchmark")
-            s1 = self._run_speed_once()
-            tel = _gather_eval_telemetry(s1)
+            def measure():
+                with runtime_span(self, "formal_window"):
+                    return self._run_speed_once()
+
+            tx.receipt = evaluate_full_batch(measure)
+            tel = _gather_eval_telemetry(thaw(tx.receipt.metrics))
             if wave_res is not None:
                 tel["wave_ms"] = wave_res["latency_ms"]
                 tel["best_wave_ms"] = best_wave
-            if s1["error_rate"] > float(self.slo_contract["max_error_rate"]):
-                _rollback_all(mark_server_dirty=needs_structural_restart)
-                return {
-                    "accepted": False,
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": True,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
-                    "eval_telemetry": tel,
-                }
-            cand_ms = s1["latency_ms"]
-            cand_tok_s = s1["output_tok_s"]
-            threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
-
-            if cand_ms <= threshold_ms:
-                self._eval_phase("commit")
-                # Do not clear the resident rollback stack until the candidate
-                # has a real, checked, reproducible source/config commit.
-                commit_sha = self._git_commit_accepted(req, cand_tok_s)
-                if commit_sha != previous_commit:
-                    committed_candidate = commit_sha
-                if not needs_structural_restart and self._has_hot_code_channel():
-                    hot_commit_attempted = True
-                    ok_commit, info_commit = self._send_hook_cmd({"action": "commit"}, timeout=15.0)
-                    if not ok_commit:
-                        raise RuntimeError(f"Hot commit was not acknowledged: {info_commit}")
-                self._server_dirty = False
-                if probe_res["latency_ms"] > 0:
-                    self.best_probe_ms = probe_res["latency_ms"]
-                if wave_res is not None and wave_res["latency_ms"] > 0:
-                    self.best_wave_ms = min(best_wave, wave_res["latency_ms"]) if best_wave > 0 else wave_res["latency_ms"]
-                with contextlib.suppress(Exception):
-                    self.refresh_accepted_runtime_launch()
-                return {
-                    "accepted": True,
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": True,
-                    "after_ms": cand_ms,
-                    "after_tok_s": cand_tok_s,
-                    "probe_ms": self.best_probe_ms,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "git_commit": commit_sha,
-                    "updated_launch": dict(self.launch_cfg),
-                    "eval_telemetry": tel,
-                }
-
-            _rollback_all(mark_server_dirty=needs_structural_restart)
-            delta_pct = ((current_best_ms - cand_ms) / current_best_ms) * 100.0
-            dead_note = f" | {tel['dead_code_warning']}" if tel.get("dead_code_warning") else ""
-            return {
-                "accepted": False,
-                "apply_mode": apply_mode,
-                "unit_test_passed": True,
-                "byte_exact_passed": True,
-                "after_ms": cand_ms,
-                "after_tok_s": cand_tok_s,
-                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                "reject_reason": f"Insufficient full-bench speedup ({delta_pct:+.2f}% < +{min_gain_pct:.2f}%, {cand_ms}ms vs best {current_best_ms}ms){dead_note}",
-                "eval_telemetry": tel,
-            }
-
+            verdict = gate.decide(tx.receipt)
+            if not verdict.passed:
+                if verdict.terminal == "performance_rejected" and tel.get("dead_code_warning"):
+                    verdict = GateVerdict(False, verdict.reason + " | " + tel["dead_code_warning"], verdict.terminal)
+                return self._reject(tx, verdict, tel)
+            tx.verdict, tx.telemetry = verdict, tel
         except Exception as exc:
-            server_alive = False
-            if not needs_structural_restart:
-                with contextlib.suppress(Exception):
-                    if self.proc is not None and self.proc.poll() is None:
-                        _resolve_engine_hook('_http_json', _http_json)(self.port, "/health", timeout=3.0)
-                        if self.decode_host:
-                            _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/health", timeout=3.0, host="127.0.0.1")
-                            _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/health", timeout=3.0, host=self.decode_host)
-                        server_alive = True
-            rollback_error = ''
-            try:
-                _rollback_all(mark_server_dirty=(not server_alive or hot_commit_attempted), revert_hook=server_alive)
-            except Exception as rollback_exc:
-                self._server_dirty = True
-                rollback_error = f'{type(rollback_exc).__name__}: {rollback_exc}'
-            return {
-                "accepted": False,
-                "apply_mode": apply_mode,
-                "unit_test_passed": True,
-                "byte_exact_passed": False,
-                "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
-                "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,
-                                   "recovery_required":self._server_dirty},
+            return self._failed_candidate(tx, exc)
+
+        if prepared is None:
+            return self.publish(tx)
+
+    def publish(self, tx: CandidateTransaction) -> Dict[str, Any]:
+        """Publish verified evidence once, in Git → resident acknowledgement → accepted state order."""
+        self._require_active(tx)
+        if not tx.verdict or not tx.verdict.passed or tx.receipt is None:
+            raise RuntimeError("Publication requires a passing measurement")
+        try:
+            self._eval_phase("commit")
+            cand_tok_s = tx.receipt.metrics["output_tok_s"]
+            commit_sha = self._git_commit_accepted(tx.update.request, cand_tok_s)
+            if commit_sha != tx.saved.head:
+                tx.committed_candidate = commit_sha
+            if not tx.update.restart and self._has_hot_code_channel():
+                tx.hot_commit_attempted = True
+                self.slot.commit()
+            self._server_dirty = False
+            tel = tx.telemetry
+            if tel["probe_ms"] > 0:
+                self.best_probe_ms = tel["probe_ms"]
+            if tel.get("wave_ms", 0) > 0:
+                self.best_wave_ms = min(tel["best_wave_ms"], tel["wave_ms"])
+            with contextlib.suppress(Exception):
+                self.refresh_accepted_runtime_launch()
+            result = {
+                "accepted": True, "apply_mode": tx.update.mode,
+                "unit_test_passed": True, "byte_exact_passed": True,
+                "after_ms": tx.receipt.metrics["latency_ms"], "after_tok_s": cand_tok_s,
+                "probe_ms": self.best_probe_ms, "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
+                "git_commit": commit_sha, "updated_launch": dict(self.launch_cfg), "eval_telemetry": tel,
             }
+        except Exception as exc:
+            return self._failed_candidate(tx, exc)
+        return self._finish_candidate(tx, result)
 
-    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
-        # The evaluator owns an isolated worktree. Never absorb bytecode,
-        # compiler caches, logs, or somebody else's staged work into a win.
-        staged = subprocess.run(['git','diff','--cached','--name-only'],cwd=self.engine_dir,
-                                capture_output=True,text=True,check=True)
-        if staged.stdout.strip():
-            raise RuntimeError('Refusing acceptance with pre-existing staged changes')
-        launch_snap = self.engine_dir / "orsi_accepted_launch.json"
-        stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
-        snapshots=[launch_snap,stage_snap]
-        before={p:p.read_bytes() if p.exists() else None for p in snapshots}
-        paths=sorted({e.file_path for e in req.all_edits()}|{p.name for p in snapshots})
+    def _failed_candidate(self, tx, exc):
+        failed_phase = self._phase_name
+        server_alive = False
+        if not tx.update.restart:
+            with contextlib.suppress(Exception):
+                if self.proc is not None and self.proc.poll() is None:
+                    _resolve_engine_hook('_http_json', _http_json)(self.port, "/health", timeout=3.0)
+                    if self.decode_host:
+                        _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/health", timeout=3.0, host="127.0.0.1")
+                        _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/health", timeout=3.0, host=self.decode_host)
+                    server_alive = True
+        rollback_error = ''
         try:
-            launch_snap.write_text(json.dumps(self.launch_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            # Persist empty overrides too: otherwise clearing the last override
-            # leaves a stale accepted file that re-enables it on cold replay.
-            stage_snap.write_text(
-                json.dumps(
-                    {"prefill": self.prefill_overrides, "decode": self.decode_overrides, "env": self.env_overrides},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            subprocess.run(['git','add','--',*paths],cwd=self.engine_dir,check=True,capture_output=True)
-            diff = subprocess.run(['git','diff','--cached','--quiet'],cwd=self.engine_dir,capture_output=True)
-            if diff.returncode not in (0,1):
-                diff.check_returncode()
-            if diff.returncode==1:
-                msg = f"[{req.role}] {req.target_scope} -> {tok_s:.1f} tok/s: {req.hypothesis[:72]}"
-                subprocess.run(['git','commit','-m',msg],cwd=self.engine_dir,capture_output=True,check=True)
-            return self.current_git_head()
-        except Exception:
-            subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
-            for path,content in before.items():
-                if content is None:path.unlink(missing_ok=True)
-                else:path.write_bytes(content)
-            raise
-
-    def current_git_head(self) -> str:
-        if not self.engine_dir.is_dir():
-            return ""
-        try:
-            r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.engine_dir, capture_output=True, text=True)
-            return r.stdout.strip()
-        except OSError:
-            return ""
-
-    # ---------------------------------------- Stack-Traced Runtime Profiling
+            self._restore(tx, dirty=(not server_alive or tx.hot_commit_attempted), revert_hook=server_alive)
+        except Exception as rollback_exc:
+            self._server_dirty = True
+            rollback_error = f'{type(rollback_exc).__name__}: {rollback_exc}'
+        result = {
+            "measurement_terminal": (
+                "interrupted" if isinstance(exc, InterruptedError) else
+                "commit_failed" if failed_phase == "commit" else "runtime_failed"
+            ),
+            "accepted": False,
+            "apply_mode": tx.update.mode,
+            "unit_test_passed": True,
+            "byte_exact_passed": False,
+            "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
+            "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
+            "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,
+                               "recovery_required":self._server_dirty},
+        }
+        return self._finish_candidate(tx, result)
