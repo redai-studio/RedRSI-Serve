@@ -483,8 +483,8 @@ class WorkflowErrorTests(unittest.TestCase):
         worker.board.observe_counts.assert_called_once_with("workflow_errors", **{kind: 1})
 
     def test_server_and_network_errors_do_not_blame_solver(self):
-        for exc, kind in ((HTTPError("u", 429, "limit", {}, None), "rate_limit"),
-                          (HTTPError("u", 503, "down", {}, None), "provider"),
+        for exc, kind in ((HTTPError("u", 429, "limit", {}, io.BytesIO()), "rate_limit"),
+                          (HTTPError("u", 503, "down", {}, io.BytesIO()), "provider"),
                           (URLError("untrusted detail"), "network"),
                           (TypeError("untrusted detail"), "internal"),
                           (WorkflowResponseError("Malformed workflow"), "format")):
@@ -492,6 +492,15 @@ class WorkflowErrorTests(unittest.TestCase):
                 self.addCleanup(exc.close)
             with self.subTest(kind=kind):
                 self.check_round(exc, kind)
+
+    def test_parse_dotenv_value_handles_quotes_and_inline_comments(self):
+        from redrsi_serve.orchestration.llm_client import _parse_dotenv_value
+
+        self.assertEqual(_parse_dotenv_value('"sk-abc"  # production'), "sk-abc")
+        self.assertEqual(_parse_dotenv_value("'sk-abc#inner' # trailing"), "sk-abc#inner")
+        self.assertEqual(_parse_dotenv_value(r'"a\"b#c" # comment'), 'a"b#c')
+        self.assertEqual(_parse_dotenv_value("http://127.0.0.1:8000/v1  # local"), "http://127.0.0.1:8000/v1")
+        self.assertEqual(_parse_dotenv_value("model#v2"), "model#v2")
 
     def test_bad_http_200_envelope_is_not_bad_model_json(self):
         for protocol, raw in (("openai", b'<html>gateway</html>'), ("openai", b'{"error":{}}'),

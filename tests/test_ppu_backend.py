@@ -98,12 +98,62 @@ class PPUDoctorAndCLITests(unittest.TestCase):
 class PPUNativeEnvTests(unittest.TestCase):
     def test_restores_ppu_env_prefixes_and_lib_dirs(self):
         pid1 = {"PPU_SDK": "/opt/pg1", "PPU_VERSION": "2.2.1", "LD_LIBRARY_PATH": "/opt/pg1/lib"}
-        result = native_environment(
-            {"PPU_HOME": "/usr/local/PPU_SDK"}, "sglang", REPO_ROOT,
-            pid1_environment=pid1, ascend_present=False, ppu_present=True,
-        )
+        with mock.patch(
+            "redrsi_serve.native_environment._addressed_ifnames",
+            return_value={"bond0": "198.51.100.10"},
+        ):
+            result = native_environment(
+                {"PPU_HOME": "/usr/local/PPU_SDK"}, "sglang", REPO_ROOT,
+                pid1_environment=pid1, ascend_present=False, ppu_present=True,
+            )
         self.assertEqual(result["PPU_VERSION"], "2.2.1")
         self.assertIn("/opt/pg1/lib", result["LD_LIBRARY_PATH"])
+
+    def test_ppu_socket_ifname_two_round_detection_and_override(self):
+        from redrsi_serve.native_environment import _detect_ppu_socket_ifname
+
+        # Round 1: exact POD_IP match wins over earlier bond0
+        with mock.patch(
+            "redrsi_serve.native_environment._addressed_ifnames",
+            return_value={"bond0": "198.51.100.1", "bond1": "198.51.100.2", "eth1": "198.51.100.3"},
+        ):
+            self.assertEqual(_detect_ppu_socket_ifname(("198.51.100.2",)), "bond1")
+            # Round 2: fallback picks first UP addressed NIC (bond0 preferred)
+            self.assertEqual(_detect_ppu_socket_ifname(("",)), "bond0")
+
+        orig_is_dir = pathlib.Path.is_dir
+
+        def fake_is_dir(p: pathlib.Path) -> bool:
+            if str(p) == "/sys/class/net":
+                return True
+            return orig_is_dir(p)
+
+        # Explicit user socket ifname override always wins without probing error
+        with mock.patch.object(pathlib.Path, "is_dir", fake_is_dir), mock.patch(
+            "redrsi_serve.native_environment._addressed_ifnames",
+            return_value={},
+        ):
+            explicit = native_environment(
+                {"PPU_HOME": "/usr/local/PPU_SDK", "GLOO_SOCKET_IFNAME": "bond2"},
+                "sglang",
+                REPO_ROOT,
+                pid1_environment={},
+                ascend_present=False,
+                ppu_present=True,
+            )
+            self.assertEqual(explicit["GLOO_SOCKET_IFNAME"], "bond2")
+            self.assertNotIn("HCCL_SOCKET_IFNAME", explicit)
+
+            # No addressed physical/bonded NIC raises actionable RuntimeError
+            with self.assertRaisesRegex(RuntimeError, "PPU socket interface could not be auto-detected"):
+                native_environment(
+                    {"PPU_HOME": "/usr/local/PPU_SDK"},
+                    "sglang",
+                    REPO_ROOT,
+                    pid1_environment={},
+                    ascend_present=False,
+                    ppu_present=True,
+                )
 
     def test_non_accel_environment_unchanged(self):
         env = {"PATH": "/usr/bin"}
@@ -116,12 +166,27 @@ class PPUSandboxAndRooflineTests(unittest.TestCase):
     def test_ppu_foreign_tokens(self):
         self.assertTrue(is_foreign_or_unused_file("models/ascend/foo.py", vendor="ppu"))
         self.assertTrue(is_foreign_or_unused_file("ops/_hip_float16.py", vendor="ppu"))
+        self.assertTrue(is_foreign_or_unused_file("vllm_ascend/worker/npu_input_batch.py", vendor="nvidia"))
+        self.assertFalse(is_foreign_or_unused_file("vllm/v1/worker/gpu_input_batch.py", vendor="nvidia"))
+        self.assertFalse(is_foreign_or_unused_file("vllm/v1/worker/gpu_input_batch.py", vendor="ppu"))
+        self.assertFalse(is_foreign_or_unused_file("vllm/inputs/data.py", vendor="rocm"))
         self.assertFalse(is_foreign_or_unused_file("srt/models/deepseek_v4.py", vendor="ppu"))
         self.assertFalse(is_foreign_or_unused_file("srt/layers/flashinfer_attn.py", vendor="ppu"))
 
-    def test_roofline_has_ppu_spec(self):
+    def test_roofline_has_ppu_spec_and_distinguishes_h200_from_h20(self):
+        from redrsi_serve.governance.roofline import _select_hardware_spec
+
         self.assertIn("PPU-ZW810E", HARDWARE_SPECS)
         self.assertIn("ZW810E", HARDWARE_SPECS)
+        k_h200, spec_h200, ok_h200 = _select_hardware_spec("NVIDIA H200 SXM")
+        k_gh200, spec_gh200, ok_gh200 = _select_hardware_spec("NVIDIA GH200 480GB")
+        k_h20_3e, spec_h20_3e, _ = _select_hardware_spec("NVIDIA H20-3e")
+        k_h20, spec_h20, _ = _select_hardware_spec("NVIDIA H20")
+        self.assertTrue(ok_h200 and ok_gh200)
+        self.assertEqual((k_h200, spec_h200["bf16_tflops"]), ("H200", 989.0))
+        self.assertEqual((k_gh200, spec_gh200["bf16_tflops"]), ("GH200", 989.0))
+        self.assertEqual((k_h20_3e, spec_h20_3e["hbm_gb_s"]), ("H20-3e", 4800.0))
+        self.assertEqual((k_h20, spec_h20["bf16_tflops"]), ("H20", 148.0))
 
 
 class PPURepoLayoutTests(unittest.TestCase):

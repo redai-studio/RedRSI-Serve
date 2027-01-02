@@ -219,6 +219,69 @@ class TestV13SelfEvolvingSystem(unittest.TestCase):
         self.assertIn("OFFLINE_2NODE_SYMMETRIC_POOL_OPPORTUNITY", joined)
         self.assertIn("CHECKPOINT_SPECULATIVE_HEAD_AVAILABLE", joined)
 
+    def test_stage_shares_and_dense_model_moe_exclusion(self) -> None:
+        from redrsi_serve.workflow_evolution import _stage_shares
+
+        self.assertEqual(
+            _stage_shares({"single_req_ttft_ms": 12.0, "single_req_tpot_ms": 4.0,
+                           "estimated_prefill_share_pct": 72.5, "estimated_decode_share_pct": 27.5}),
+            (72.5, 27.5),
+        )
+        # Failed single-req probe (0.0 ms) must not trust clamped estimated_* shares
+        self.assertEqual(
+            _stage_shares({"single_req_ttft_ms": 0.0, "single_req_tpot_ms": 0.0,
+                           "estimated_prefill_share_pct": 95.0, "estimated_decode_share_pct": 5.0,
+                           "prefill_share_pct": 0.0, "decode_share_pct": 100.0}),
+            (0.0, 100.0),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = pathlib.Path(td)
+            board = SharedOptimizationBoard(run_dir=run_dir, model_name="Qwen-Dense", gpu_name="H800", tp_size=4)
+            board.model_introspection = {"arch_summary": {"architectures": ["Qwen2ForCausalLM"], "n_routed_experts": 0}}
+            board.hotspots = [{"name": "cutlass_gemm_bf16", "share_pct": 42.0}]
+            board.update_agent_status("agent_schedule", "schedule", "idle", "")
+            board.update_agent_status("agent_model_layer", "model_layer", "idle", "")
+            tm = _DummyTeamManager(
+                {
+                    "agent_schedule": _DummyWorker("agent_schedule", "schedule"),
+                    "agent_model_layer": _DummyWorker("agent_model_layer", "model_layer"),
+                },
+                max_spec=4,
+                min_spec=2,
+            )
+            ev = WorkflowAndFleetEvolver(run_dir, min_agents=2, max_agents=4)
+            ev.autoscale_fleet(team_mgr=tm, board=board, scheduler=None, force=True)
+            self.assertNotIn("kernel_moe", {w.role for w in tm.workers.values()})
+
+    def test_hotspot_token_matching_and_peak_share_mission_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ev = WorkflowAndFleetEvolver(pathlib.Path(td), min_agents=2, max_agents=5)
+            ranked = dict(
+                (role, (score, reason))
+                for role, score, reason in ev.compute_bottleneck_role_demand(
+                    {
+                        "hotspots": [
+                            {"name": "flash_fwd_splitkv_kernel", "share_pct": 40.0},
+                            {"name": "rotary_embedding_kernel", "share_pct": 3.0},
+                            {"name": "quant_flat_kernel", "share_pct": 15.0},
+                            {"name": "compact_indices_kernel", "share_pct": 12.0},
+                            {"name": "flashinfer_rmsnorm_kernel", "share_pct": 10.0},
+                            {"name": "zero_share_attn_kernel", "share_pct": 0.0},
+                        ],
+                    },
+                    n_experts=0,
+                )
+            )
+            # kernel_attn accumulates 40% + 3% (ignoring quant_flat_kernel, flashinfer_rmsnorm, and 0% share)
+            attn_score, attn_reason = ranked["kernel_attn"]
+            self.assertAlmostEqual(attn_score, 20.0 + (40.0 + 3.0) * 1.3, places=2)
+            self.assertIn("flash_fwd_splitkv_kernel", attn_reason)
+            # kernel_norm matches quant_flat_kernel (quant) and flashinfer_rmsnorm_kernel (rms), not compact_indices
+            norm_score, norm_reason = ranked["kernel_norm"]
+            self.assertAlmostEqual(norm_score, 16.0 + (15.0 + 10.0) * 1.25, places=2)
+            self.assertIn("quant_flat_kernel", norm_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,6 @@ builder. It changes dependency resolution, not model settings or arithmetic.
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import os
 import pathlib
@@ -93,6 +92,10 @@ def _addressed_ifnames() -> Dict[str, str]:
     Linux SIOCGIFADDR is used directly because CPython does not expose
     `socket.SIOCGIFADDR` on all builds.
     """
+    try:
+        import fcntl
+    except ImportError:
+        return {}
     try:
         names = [name for name in os.listdir("/sys/class/net") if name != "lo"]
     except OSError:

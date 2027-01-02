@@ -91,6 +91,51 @@ class TestDoctorAndReproducibility(unittest.TestCase):
             self.assertTrue(asc["ready_for"]["live_rsi"])
             self.assertEqual(asc["engines"]["recommended_engine_kind"], "vllm")
 
+            # Ascend with SGLang only selects sglang and blanks unavailable bundle commands; dual-engine keeps vllm
+            asc_sgl = collect_doctor_report(
+                model_path=str(mdir),
+                env={
+                    "OPENAI_BASE_URL": "http://127.0.0.1:8000/v1",
+                    "OPENAI_API_KEY": "EMPTY",
+                    "OPENAI_MODEL": "local-solver",
+                },
+                accelerator_profile={"vendor": "ascend", "count": 2, "name": "Ascend 950DT", "mem_gb": 64.0, "arch": "Ascend_950DT"},
+                installed_packages={"torch": True, "sglang": True, "vllm": False, "vllm_ascend": False},
+                lock_path=pathlib.Path(td) / "no.lock",
+            )
+            self.assertTrue(asc_sgl["ready_for"]["live_rsi"])
+            self.assertFalse(asc_sgl["ready_for"]["ablation_3way"])
+            self.assertEqual(asc_sgl["engines"]["recommended_engine_kind"], "sglang")
+            self.assertEqual(asc_sgl["recommended_commands"]["prepare_hotswap_engine"], "")
+            self.assertEqual(asc_sgl["recommended_commands"]["ablation_3way"], "")
+            self.assertIn("--engine-kind sglang", asc_sgl["recommended_commands"]["live_rsi_start"])
+            self.assertIn("sglang", format_doctor_report(asc_sgl, lang="en"))
+
+            asc_dual = collect_doctor_report(
+                model_path=str(mdir),
+                env={
+                    "OPENAI_BASE_URL": "http://127.0.0.1:8000/v1",
+                    "OPENAI_API_KEY": "EMPTY",
+                    "OPENAI_MODEL": "local-solver",
+                },
+                accelerator_profile={"vendor": "ascend", "count": 16, "name": "Ascend 910C", "mem_gb": 64.0, "arch": "Ascend_910C"},
+                installed_packages={"torch": True, "sglang": True, "vllm": True, "vllm_ascend": True},
+                lock_path=pathlib.Path(td) / "no.lock",
+            )
+            self.assertEqual(asc_dual["engines"]["recommended_engine_kind"], "vllm")
+            self.assertTrue(asc_dual["ready_for"]["ablation_3way"])
+
+            from unittest import mock
+            from redrsi_serve.orchestration.llm_client import load_dotenv_if_present
+            import os
+
+            env_path = pathlib.Path(td) / ".redrsi.env"
+            env_path.write_text('export REDRSI_TEST_DOTENV_KEY="sk-live#1"  # prod key\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("REDRSI_TEST_DOTENV_KEY", None)
+                load_dotenv_if_present([pathlib.Path(td)])
+                self.assertEqual(os.environ.get("REDRSI_TEST_DOTENV_KEY"), "sk-live#1")
+
     def test_doctor_cli_json_and_help(self) -> None:
         p_help = subprocess.run(
             [sys.executable, "-m", "redrsi_serve.run", "doctor", "--help"],

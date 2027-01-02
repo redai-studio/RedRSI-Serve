@@ -107,7 +107,8 @@ def _rank_result(cmd, workers, expected, transport_ok=True):
     errors = []
     for row in workers:
         if not isinstance(row, dict):
-            errors.append("Malformed worker receipt")
+            detail = str(row).strip()[:160]
+            errors.append(f"Malformed worker receipt ({detail})" if detail else "Malformed worker receipt")
             continue
         key = tuple(row.get(k) for k in ("dp_rank", "pp_rank", "rank"))
         if not all(type(i) is int for i in key) or key not in expected or key in by_rank:

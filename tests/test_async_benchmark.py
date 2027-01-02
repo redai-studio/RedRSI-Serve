@@ -37,6 +37,32 @@ class AsyncBenchmarkTests(unittest.IsolatedAsyncioTestCase):
             rows,_,meta=await run_requests([[1]],1,32,server.sockets[0].getsockname()[1],'vllm','model')
         self.assertFalse(rows[0][2])
         self.assertEqual(meta['error_types'],{'incomplete_output':1})
+        self.assertIsNone(meta['prefix_cache']['hit_rate'])
+
+    async def test_prefix_cache_telemetry_coverage_and_token_weighted_hit_rate(self):
+        calls=0
+        async def handle_sglang(reader,writer):
+            nonlocal calls
+            await reader.readuntil(b'\r\n\r\n')
+            calls+=1
+            cached=60 if calls==1 else 0
+            body=json.dumps({'meta_info':{'completion_tokens':8,'prompt_tokens':100,'cached_tokens':cached}}).encode()
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
+            await writer.drain();writer.close();await writer.wait_closed()
+        server=await asyncio.start_server(handle_sglang,'127.0.0.1',0)
+        async with server:
+            _,_,meta=await run_requests([[1,2],[3,4]],1,8,server.sockets[0].getsockname()[1],'sglang')
+        self.assertEqual(meta['prefix_cache'],{'reported_requests':2,'prompt_tokens':200,'cached_tokens':60,'hit_rate':0.3})
+
+        async def handle_vllm(reader,writer):
+            await reader.readuntil(b'\r\n\r\n')
+            body=json.dumps({'usage':{'completion_tokens':4,'prompt_tokens':80,'prompt_tokens_details':{'cached_tokens':0}}}).encode()
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
+            await writer.drain();writer.close();await writer.wait_closed()
+        server2=await asyncio.start_server(handle_vllm,'127.0.0.1',0)
+        async with server2:
+            _,_,meta2=await run_requests([[1,2]],1,4,server2.sockets[0].getsockname()[1],'vllm','model')
+        self.assertEqual(meta2['prefix_cache'],{'reported_requests':1,'prompt_tokens':80,'cached_tokens':0,'hit_rate':0.0})
 
 
 if __name__=='__main__':unittest.main()
