@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -19,6 +19,10 @@ HARDWARE_SPECS: Dict[str, Dict[str, float]] = {
     "GB200": {"bf16_tflops": 2250.0, "hbm_gb_s": 8000.0, "interconnect_gb_s": 1800.0},
     "H20-3e": {"bf16_tflops": 148.0, "hbm_gb_s": 4800.0, "interconnect_gb_s": 900.0},
     "GPU-HM": {"bf16_tflops": 989.0, "hbm_gb_s": 4800.0, "interconnect_gb_s": 900.0},
+    # Same envelope as GPU-HM (Hopper HBM3e, 989 BF16 TFLOPS, 4.8 TB/s). Required so
+    # token matching does not fall through to the H20 148-TFLOPS row.
+    "H200": {"bf16_tflops": 989.0, "hbm_gb_s": 4800.0, "interconnect_gb_s": 900.0},
+    "GH200": {"bf16_tflops": 989.0, "hbm_gb_s": 4800.0, "interconnect_gb_s": 900.0},
     "H20": {"bf16_tflops": 148.0, "hbm_gb_s": 4000.0, "interconnect_gb_s": 900.0},
     "H800": {"bf16_tflops": 989.0, "hbm_gb_s": 3350.0, "interconnect_gb_s": 400.0},
     "H100": {"bf16_tflops": 989.0, "hbm_gb_s": 3350.0, "interconnect_gb_s": 900.0},
@@ -77,6 +81,26 @@ def _clean_hypothesis_text(text: str, max_chars: int = 1200) -> str:
     return s
 
 
+def _gpu_name_has_token(gpu_name_l: str, token: str) -> bool:
+    """True when `token` appears as a whole SKU token, not as a substring of a longer SKU.
+
+    Substring matching classified `NVIDIA H200` / `GH200` as `H20` (148 TFLOPS) because
+    `h20` is a prefix of `h200`. Require a non-alphanumeric boundary after the token.
+    """
+    if not token:
+        return False
+    return re.search(r"(^|[^a-z0-9])" + re.escape(token.lower()) + r"(?=[^a-z0-9]|$)", gpu_name_l) is not None
+
+
+def _select_hardware_spec(gpu_name: str) -> Tuple[str, Dict[str, float], bool]:
+    """Pick the longest matching SKU so `H20-3e` wins over `H20` and `H200` over `H20`."""
+    g_low = (gpu_name or "").lower()
+    for key, spec in sorted(HARDWARE_SPECS.items(), key=lambda item: len(item[0]), reverse=True):
+        if _gpu_name_has_token(g_low, key):
+            return key, dict(spec), True
+    return "", {"bf16_tflops": 350.0, "hbm_gb_s": 2400.0, "interconnect_gb_s": 400.0}, False
+
+
 def compute_roofline_bounds(
     model_dir: pathlib.Path,
     gpu_name: str,
@@ -89,16 +113,8 @@ def compute_roofline_bounds(
     accelerator_profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute physical Speed-of-Light (SOL) lower-bound latency & max lossless throughput for ANY model & accelerator."""
-    hw: Dict[str, float] = {"bf16_tflops": 350.0, "hbm_gb_s": 2400.0, "interconnect_gb_s": 400.0}
-    matched_hw = False
-    matched_key = ""
     g_low = (gpu_name or "").lower()
-    for key, spec in HARDWARE_SPECS.items():
-        if key.lower() in g_low:
-            hw = dict(spec)
-            matched_hw = True
-            matched_key = key
-            break
+    matched_key, hw, matched_hw = _select_hardware_spec(gpu_name)
     # Guard against cloud BIOS marketing aliases (e.g., 80GB sm_90a Hopper reported under an L20-series label,
     # which would otherwise substring-match 48GB sm_89 Ada "L20").
     prof = accelerator_profile or {}
@@ -107,7 +123,7 @@ def compute_roofline_bounds(
     if (
         ("90" in prof_arch or "9.0" in prof_arch)
         and prof_mem_gb >= 70.0
-        and "h20" not in g_low
+        and not _gpu_name_has_token(g_low, "h20")
         and (not matched_hw or matched_key in ("L20", "L40S"))
     ):
         hw = dict(HARDWARE_SPECS["H800"])
