@@ -19,7 +19,7 @@ redrsi_serve/
 │   └── roofline.py                 # Analytical heterogeneous accelerator Speed-of-Light (Roofline) model
 │
 ├── orchestration/                  # Layer 2 — Multi-Agent Workflows & Verification Task Scheduler (§3.2–§3.4, §4.2)
-│   ├── llm_client.py               # Zero-dependency OpenAI-compatible solver client & JSON proposal extractor
+│   ├── llm_client.py               # Zero-dependency OpenAI-compatible & opt-in Gemini solver client & JSON proposal extractor
 │   ├── scheduler.py                # Duration-aware SJF + linear aging `CentralGPUScheduler` & CPU precheck pool
 │   ├── team.py                     # Concurrent specialist team specs, role prompts, & `AgentTeamManager`
 │   └── workflow_helpers.py         # `ThreadSafeTaskNotes`, workload diagnostics, & source-span inspector
@@ -51,13 +51,18 @@ redrsi_serve/
     ├── operator_probe.py           # Graph-replay resident micro-operator diagnostic
     ├── async_benchmark.py          # Asyncio HTTP/1.1 bounded-concurrency load generator
     ├── agent_session_bench.py      # Multi-turn multimodal agent session benchmark
+    ├── device_observer.py          # Phase-scoped exclusive GPU timeline & offline micro-gate evidence
+    ├── publication.py              # Git publication journal & idempotent receipt recovery
+    ├── source_control.py           # Revision-pinned read-only checkouts for concurrent source inspection
     ├── gui.py / web_dashboard.py   # Bilingual Terminal Kanban TUI & Web Observatory server
     └── demo.py                     # 0-GPU showcase generator
 ```
 
 ## Identity and evidence
 
-A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The existing scheduler continues to deduplicate with `PatchRequest.normalized_fingerprint()`.
+A `Snapshot` identifies the published revision, deployment and baseline metrics. A `Candidate` detaches a proposal from its mutable `PatchRequest` and can retain the snapshot it targets. The legacy `normalized_fingerprint()` is a coarse similarity hint. The board and scheduler bind `execution_fingerprint()` (exact edit locations, source bytes, extension flags, launch and validation inputs) to the published revision, launch, device binding, workload and reference pack. CPU checks retain their original parent. The GPU consumer checks again against the current parent before execution. Different requests for the same in-flight execution share one transaction and one ledger entry. Each receives its own attributed result and can detach independently. Only the last cancellation can remove queued work. A running transaction finishes under the accelerator lock.
+
+Agent source inspection and CPU validation use a shared, revision-pinned checkout of the commit published by the board. Each workflow round reads a single revision. Staged edits and unacknowledged commits remain private to the evaluator.
 
 An `ExecutionIdentity` names the exact deployment, workload, reference and device binding. It excludes queue position, proposer and promotion threshold. A `MeasurementReceipt` carries measured values. A `GateVerdict` describes eligibility for publication. Converting an existing `AttemptRecord` preserves its historical publication fields separately, including absent measurements. A new receipt alone cannot reconstruct a publication record.
 
@@ -91,6 +96,12 @@ The scheduler holds the same accelerator lock throughout `apply_verify_and_commi
 | `rollback` | Discard staged changes and restore the saved workspace. Revert a hot worker or mark the service for cold recovery. Local evidence survives a deliberate discard. |
 
 Preparation failures and rejected measurements roll back automatically. A runtime interruption has no Gate verdict. A failed worker acknowledgement preserves the rejected commit under `refs/orsi/rejected/`, conditionally restores the parent and requires service recovery. A closed transaction cannot publish again.
+
+For a managed Git checkout the scheduler journals a single publication intent before staging. A unique commit trailer binds a child to its parent. A hot publication additionally requires a durable worker acknowledgement. On restart, the board replays a confirmed receipt once, or rolls back only the owned files and unacknowledged commit. An unrelated HEAD stops recovery. The intent is removed after the board snapshot is replaced.
+
+The board rebuilds its decision index from `attempts.jsonl` and applies only the tail newer than the last durable snapshot to aggregate counters. The 30 most recent rejections are a display window. Terminal IDs without a physical attempt are retained in the snapshot so cancellation and shared receipts remain idempotent after a restart.
+
+On resume, the controller checks the published Git revision, launch, topology, workload and recorded search settings before starting workers. It restores the full workflow state and prior screening measurements, then verifies the winner against the frozen reference pack without recalibration. An older bootstrap-only run may identify its reference by the original output digest. Downtime counts against the search budget. An explicit extension increases the total minutes from the original start.
 
 ## Measurement evidence
 

@@ -47,8 +47,8 @@ def attach_control(app: Any) -> Any:
         core = client.engine_core
 
         if action in _COLLECTIVE_RPC_ACTIONS:
-            command["run_dir"] = os.environ["OPEN_RSI_V12_CMD_DIR"]
-            command["generation"] = os.environ["OPEN_RSI_ENGINE_GENERATION"]
+            command.setdefault("run_dir", os.environ["OPEN_RSI_V12_CMD_DIR"])
+            command.setdefault("generation", os.environ["OPEN_RSI_ENGINE_GENERATION"])
             result = await asyncio.wait_for(
                 core.call_utility_all_async(
                     "collective_rpc", "orsi_control", 60, (json.dumps(command),), {}

@@ -166,6 +166,7 @@ class RSIWorkerExtension:
         try:
             for m_entry in modules_payload:
                 mod_name = str(m_entry["module_name"])
+                sym_prefix = _hh._symbol_prefix(m_entry)
                 new_source = str(m_entry["new_source"])
                 mod = sys.modules.get(mod_name)
                 if mod is None:
@@ -197,7 +198,7 @@ class RSIWorkerExtension:
                             prev_attr = old_val.__dict__.get(attr_k)
                             if prev_attr is attr_v:
                                 continue
-                            sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}.{attr_k}"
+                            sym_tag = f"{sym_prefix}{name}.{attr_k}"
                             wrapped_attr = _wrap_callable_with_counter(attr_v, sym_tag)
                             try:
                                 setattr(old_val, attr_k, wrapped_attr)
@@ -218,7 +219,7 @@ class RSIWorkerExtension:
                             restorers.append(_restore_cls)
                         continue
 
-                    sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}"
+                    sym_tag = f"{sym_prefix}{name}"
                     bound_val = _wrap_callable_with_counter(new_val, sym_tag)
                     mod.__dict__[name] = bound_val
                     rebound_symbols.append(sym_tag)
@@ -375,10 +376,15 @@ class RSIWorkerExtension:
             result = execute_operator_probe(command["spec"], str(self.device), pathlib.Path(root) / "operator_probe_sources")
             result.update(rank=int(self.rank), dp_rank=int(getattr(self.parallel_config, "data_parallel_rank", 0)))
             return result
+        def receipt(result):
+            return dict(result, action=action, command_id=command.get("command_id"),
+                        generation=generation, run_dir=root, rank=int(self.rank), pp_rank=0,
+                        dp_rank=int(getattr(self.parallel_config, "data_parallel_rank", 0)))
+
         if action == "hot_code":
-            return self._hot_code_vllm(command)
+            return receipt(self._hot_code_vllm(command))
         if action == "revert":
-            return self._revert_vllm()
+            return receipt(self._revert_vllm())
         if action == "reset_stats":
             _hh = _load_hot_hook_module()
             for k in list(_hh._EAGER_CALL_COUNTS.keys()):
@@ -405,7 +411,7 @@ class RSIWorkerExtension:
         if action == "commit":
             _VLLM_ACTIVE_RESTORERS = []
             _VLLM_GRAPH_RECAPTURED_DIRTY = False
-            return {"ok": True, "committed": True}
+            return receipt({"ok": True, "committed": True})
         if action != "ping":
             raise ValueError("Unsupported worker control action")
 
@@ -446,6 +452,7 @@ class RSIWorkerExtension:
                     graph_objects[name]["value"] = value
         return {
             "ok": True, "run_dir": root, "generation": generation, "pid": pid, "starttime": birth,
+            "action": action, "command_id": command.get("command_id"), "pp_rank": 0,
             "rank": int(self.rank), "local_rank": int(self.local_rank),
             "dp_rank": int(getattr(parallel, "data_parallel_rank", 0)),
             "tensor_parallel_size": int(parallel.tensor_parallel_size),

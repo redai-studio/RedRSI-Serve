@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import json
 import pathlib
 import queue
@@ -10,7 +11,8 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.board import (
@@ -22,6 +24,8 @@ from redrsi_serve.board import (
     verify_role_write_acl_and_hygiene,
 )
 from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.governance.roofline import _clean_hypothesis_text
+from redrsi_serve.source_control import published_source_dir
 
 
 def _resolve_acl_verifier():
@@ -34,6 +38,10 @@ def _resolve_acl_verifier():
 # ---------------------------------------------------------------------------
 # Central Accelerator Scheduler (CPU Precheck/Compile Pool -> FIFO ReadyQueue -> Single Lock)
 # ---------------------------------------------------------------------------
+
+class SubmissionError(RuntimeError):
+    """The queue could not admit a submission."""
+
 
 @dataclass(order=True)
 class _QueuedItem:
@@ -60,6 +68,8 @@ class CentralGPUScheduler:
     ) -> None:
         self.engine = engine
         self.board = board
+        # The reference can be loaded after the scheduler is constructed.
+        self.board.measurement_inputs = self._measurement_inputs
         self.min_gain_pct = min_gain_pct
         self.evolver = evolver
         self.team_mgr_ref: Optional[Any] = None
@@ -68,7 +78,7 @@ class CentralGPUScheduler:
 
         self._cpu_pool = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="cpu-acl")
         self._ready_q: queue.PriorityQueue[_QueuedItem] = queue.PriorityQueue()
-        self._pending_fingerprints: set[str] = set()
+        self._consumers: Dict[str, Dict[str, Tuple[PatchRequest, concurrent.futures.Future]]] = {}
         self._pending_futures: Dict[str, concurrent.futures.Future] = {}
         self._seq_lock = threading.Lock()
         self._seq = 0
@@ -93,6 +103,15 @@ class CentralGPUScheduler:
         self._idle_started = None
         self._no_ready_total_sec = 0.0
         self.engine.eval_phase_callback = self._publish_eval_phase
+        self.engine._publication_board = board
+
+    def _measurement_inputs(self):
+        fields = ("engine_kind", "reference_pack_sha256", "speed_requests", "speed_concurrency",
+                  "speed_input_len", "speed_output_len", "workload_mode", "shared_prefix_tokens",
+                  "input_len_buckets", "agent_session_spec", "strict_measurement", "slo_contract",
+                  "peer_hosts", "decode_host", "gpu_count")
+        return {"model_path": str(getattr(self.engine, "model_path", "")),
+                **{k: getattr(self.engine, k, None) for k in fields}}
 
     def _publish_eval_phase(self, phase):
         item = self._active_item
@@ -111,7 +130,8 @@ class CentralGPUScheduler:
         return self._service_costs.get(key, default[key])
 
     def _event(self, event, item=None, **extra):
-        if self._stop_ev.is_set():
+        # stop() cancels queued futures, but a running dispatch still settles.
+        if self._stop_ev.is_set() and event not in ('started', 'finished'):
             return
         record = {'ts': time.time(), 'event': event, **extra}
         if item is not None:
@@ -262,39 +282,79 @@ class CentralGPUScheduler:
             self._gpu_thread.join()
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
-        fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
-        fp = req.normalized_fingerprint()
-        self.board.observe_counts("scheduler", submissions=1)
-
-        # Only exceptional futures bypass record_attempt. Never acquire the
-        # scheduler lock here: admission can settle a future while holding it.
-        def observe_unrecorded(done):
-            if done.cancelled() or isinstance(done.exception(), InterruptedError):
-                self.board.observe_candidate(req.req_id, "interrupted")
-            elif done.exception() is not None:
-                self.board.observe_candidate(req.req_id, "submission_failed")
-
-        fut.add_done_callback(observe_unrecorded)
+        """Each caller owns a cancellable view. Only the physical job owns the transaction."""
+        view = concurrent.futures.Future()
+        fp = self.board.execution_key(req)
         with self._seq_lock:
+            consumers = self._consumers.get(fp)
+            if consumers is not None and req.req_id in consumers:
+                view.set_exception(SubmissionError("Candidate already pending; wait for its GPU result"))
+                return view
+            self.board.observe_counts("scheduler", submissions=1)
             if self._stop_ev.is_set():
-                fut.cancel()
-                return fut
-            if fp in self._pending_fingerprints:
-                fut.set_exception(RuntimeError("Candidate already pending; wait for its GPU result"))
-                return fut
-            if len(self._pending_futures) >= self.max_pending_requests:
-                fut.set_exception(RuntimeError('GPU queue capacity reached; wait for pending results before submitting more work'))
-                return fut
-            self._pending_fingerprints.add(fp)
-            self._pending_futures[fp] = fut
-        def release(_future):
+                self.board.observe_candidate(req.req_id, "interrupted")
+                view.cancel()
+                return view
+            if consumers is None:
+                if len(self._pending_futures) >= self.max_pending_requests:
+                    self.board.observe_candidate(req.req_id, "submission_failed")
+                    view.set_exception(SubmissionError("GPU queue capacity reached; wait for pending results before submitting more work"))
+                    return view
+                # Snapshot reads can finish out of order. Preserve FIFO for ready peers of equal cost.
+                self._seq += 1
+                sequence = self._seq
+                consumers = self._consumers[fp] = {}
+                self._pending_futures[fp] = concurrent.futures.Future()
+            fut = self._pending_futures[fp]
+            first = not consumers
+            consumers[req.req_id] = (req, view)
+
+        def detach(done):
+            if not done.cancelled():
+                return
             with self._seq_lock:
-                self._pending_fingerprints.discard(fp)
-                self._pending_futures.pop(fp, None)
-        fut.add_done_callback(release)
+                if self._consumers.get(fp) is not consumers or fut.running() or fut.done():
+                    return
+                if not all(v.cancelled() for _, v in consumers.values()):
+                    return
+                del self._consumers[fp], self._pending_futures[fp]
+            fut.cancel()
+
+        view.add_done_callback(detach)
+        if not first:
+            return view
+
+        def deliver(done):
+            with self._seq_lock:
+                if self._consumers.get(fp) is consumers:
+                    del self._consumers[fp], self._pending_futures[fp]
+            for owner, result in consumers.values():
+                if done.cancelled():
+                    self.board.observe_candidate(owner.req_id, "interrupted")
+                    result.cancel()
+                elif done.exception() is not None:
+                    error = done.exception()
+                    terminal = "interrupted" if isinstance(error, InterruptedError) else "submission_failed"
+                    if not self.board.has_pending_publication(owner.req_id):
+                        self.board.observe_candidate(owner.req_id, terminal)
+                    if result.set_running_or_notify_cancel():
+                        result.set_exception(error)
+                else:
+                    waiting = result.set_running_or_notify_cancel()
+                    if owner is not req:
+                        self.board.observe_candidate(owner.req_id, "shared_result" if waiting else "interrupted")
+                    if waiting:
+                        rec = done.result()
+                        result.set_result(replace(rec, req_id=owner.req_id, agent_id=owner.agent_id,
+                                                  target_scope=owner.target_scope,
+                                                  hypothesis=_clean_hypothesis_text(owner.hypothesis),
+                                                  eval_telemetry=copy.deepcopy(rec.eval_telemetry)))
+
+        fut.add_done_callback(deliver)
+
         def validate():
             try:
-                self._validate_on_cpu_and_enqueue(req, fut)
+                self._validate_on_cpu_and_enqueue(req, fut, sequence)
             except Exception as exc:
                 # Always settle the caller's future, including compiler/precheck crashes.
                 if not fut.done():
@@ -302,8 +362,9 @@ class CentralGPUScheduler:
         try:
             self._cpu_pool.submit(validate)
         except Exception as exc:
-            fut.set_exception(exc)
-        return fut
+            if not fut.done():
+                fut.set_exception(exc)
+        return view
 
     def submit_probe(self, agent_id, role, spec):
         from redrsi_serve.operator_probe import validate_spec
@@ -330,9 +391,9 @@ class CentralGPUScheduler:
         with self._seq_lock:
             if self._stop_ev.is_set():future.cancel();return future
             if key in self._pending_futures:
-                future.set_exception(RuntimeError('Identical operator probe already pending'));return future
+                future.set_exception(SubmissionError('Identical operator probe already pending'));return future
             if len(self._pending_futures) >= self.max_pending_requests:
-                future.set_exception(RuntimeError('GPU queue capacity reached; wait for pending results'));return future
+                future.set_exception(SubmissionError('GPU queue capacity reached; wait for pending results'));return future
             self._pending_futures[key]=future;self._seq+=1
             item=_QueuedItem(0,self._seq,req,future,kind='operator_probe',probe_spec=spec)
         def release(_future):
@@ -408,38 +469,46 @@ class CentralGPUScheduler:
         self,
         req: PatchRequest,
         fut: concurrent.futures.Future[AttemptRecord],
+        sequence: Optional[int] = None,
     ) -> None:
         cpu_started = time.monotonic()
         if fut.cancelled():
             return
+        # A publication can finish while a CPU check runs. Keep its decision on the original parent.
+        with self.board._lock:
+            source_commit = self.board.current_commit
+            record = partial(self.board.record_attempt, _fingerprint=self.board.execution_key(req))
+            dup_info = self.board.check_duplicate(req)
         stop_now, stop_why = self.board.should_stop()
         if stop_now or self._stop_ev.is_set():
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}",
                 measurement_terminal="interrupted",
             )
             fut.set_result(rec)
             return
 
-        dup_info = self.board.check_duplicate(req)
         if dup_info:
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Duplicate patch ({dup_info})"
             )
             fut.set_result(rec)
             return
 
         if hasattr(self.engine, "is_effective_noop") and self.engine.is_effective_noop(req):
-            rec = self.board.record_attempt(req, accepted=False, apply_mode="precheck_reject",
+            rec = record(req, accepted=False, apply_mode="precheck_reject",
                                             reject_reason="No effective runtime change: requested values already match the accepted workers")
             fut.set_result(rec)
             return
 
+        source_dir = self.engine.engine_dir
+        if req.all_edits():
+            source_dir = published_source_dir(source_dir, self.board.run_dir, source_commit)
         is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
         cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
         ok, err_reason, cand_sources = _resolve_acl_verifier()(
             req,
-            self.engine.engine_dir,
+            source_dir,
             cli_schema=None if is_direct_mode else self.board.cli_schema,
             weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
@@ -447,7 +516,7 @@ class CentralGPUScheduler:
             cold_only_runtime=cold_only_rt,
         )
         if not ok:
-            rec = self.board.record_attempt(
+            rec = record(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason
             )
             fut.set_result(rec)
@@ -469,7 +538,7 @@ class CentralGPUScheduler:
         if hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
-                self.engine.engine_dir,
+                source_dir,
                 engine_kind=str(getattr(self.engine, "engine_kind", "sglang") or "sglang"),
                 candidate_sources=cand_sources,
                 runtime_context=self.board.runtime_context,
@@ -479,14 +548,14 @@ class CentralGPUScheduler:
                 req, cls_res, require_explicit_declaration=False
             )
             if not ok_tier:
-                rec = self.board.record_attempt(
+                rec = record(
                     req, accepted=False, apply_mode="precheck_reject", reject_reason=tier_err
                 )
                 fut.set_result(rec)
                 return
+            # The slot resolves automatic recapture from this tier. Do not rewrite
+            # the caller's explicit/automatic input between admission and publication.
             req.resolved_eval_tier = cls_res.tier
-            if req.recapture_decode_graph is None and cls_res.is_hot:
-                req.recapture_decode_graph = cls_res.recapture_decode_graph
             is_cold = cls_res.tier == TIER_COLD_RESTART
         else:
             is_cold = bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys)
@@ -499,7 +568,7 @@ class CentralGPUScheduler:
             req.role in ("kernel_attn", "kernel_moe", "kernel_norm", "model_layer")
             or (req.role in ("comm_compile", "spec_graph") and not all_l_keys)
         ):
-            rec = self.board.record_attempt(
+            rec = record(
                 req,
                 accepted=False,
                 apply_mode="precheck_reject",
@@ -542,7 +611,7 @@ class CentralGPUScheduler:
             non_macro = [k for k in all_l_keys if k not in HIGH_LEVERAGE_MACRO_KEYS and not k.startswith("speculative_")]
             is_cold_source_or_env_only = not all_l_keys and bool(req.env_updates or req.all_edits())
             if non_macro or is_cold_source_or_env_only:
-                rec = self.board.record_attempt(
+                rec = record(
                     req,
                     accepted=False,
                     apply_mode="precheck_reject",
@@ -584,7 +653,7 @@ class CentralGPUScheduler:
                 if not block_cold:
                     self._cold_in_flight += 1
             if block_cold:
-                rec = self.board.record_attempt(
+                rec = record(
                     req,
                     accepted=False,
                     apply_mode="precheck_reject",
@@ -606,7 +675,7 @@ class CentralGPUScheduler:
                 if is_cold:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
-                rec=self.board.record_attempt(req,accepted=False,apply_mode='precheck_reject',
+                rec=record(req,accepted=False,apply_mode='precheck_reject',
                     reject_reason='Native CPU configuration validation: '+native['reason'],
                     eval_telemetry={'native_preflight':native,'cpu_precheck_sec':round(time.monotonic()-cpu_started,4)})
                 fut.set_result(rec)
@@ -632,7 +701,7 @@ class CentralGPUScheduler:
                 if is_cold:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
-                rec = self.board.record_attempt(
+                rec = record(
                     req, accepted=False, apply_mode="compile_reject", reject_reason=c_err
                 )
                 fut.set_result(rec)
@@ -640,9 +709,12 @@ class CentralGPUScheduler:
 
         # Priority: 0 = hot_fast (<0.2s apply, 0s graph recapture), 1 = hot_graph (~4s graph recapture), 2 = cold_restart
         prio = 2 if is_cold else (0 if getattr(req, "resolved_eval_tier", "") == "hot_fast" else 1)
-        with self._seq_lock:
-            self._seq += 1
-            item = _QueuedItem(priority=prio, seq=self._seq, req=req, fut=fut, cpu_precheck_sec=time.monotonic() - cpu_started, source_commit=self.board.current_commit)
+        if sequence is None:
+            with self._seq_lock:
+                self._seq += 1
+                sequence = self._seq
+        item = _QueuedItem(priority=prio, seq=sequence, req=req, fut=fut,
+                           cpu_precheck_sec=time.monotonic() - cpu_started, source_commit=source_commit)
         if self._stop_ev.is_set() or fut.cancelled():
             if is_cold:
                 with self._seq_lock:
@@ -661,7 +733,7 @@ class CentralGPUScheduler:
             apply_mode=str(res["apply_mode"]),
             after_ms=res.get("after_ms"),
             after_tok_s=res.get("after_tok_s"),
-            byte_exact_passed=bool(res.get("byte_exact_passed")),
+            byte_exact_passed=res.get("byte_exact_passed"),
             unit_test_passed=bool(res.get("unit_test_passed", True)),
             gpu_eval_sec=measured_eval_s,
             reject_reason=str(res.get("reject_reason") or ""),
@@ -716,7 +788,15 @@ class CentralGPUScheduler:
             )
             is_cold = item.priority == 2
             measured_eval_s: Optional[float] = None
+            published = False
             try:
+                # A queued request may now target an already measured successor.
+                dup_info = self.board.check_duplicate(req)
+                if dup_info:
+                    fut.set_result(self.board.record_attempt(
+                        req, accepted=False, apply_mode="precheck_reject",
+                        reject_reason=f"Duplicate patch ({dup_info})"))
+                    continue
                 is_cold = (self.engine.requires_structural_reload(req) if hasattr(self.engine, 'requires_structural_reload')
                            else bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys))
                 # CPU filtering is advisory; never bypass rebase/accuracy/full
@@ -758,6 +838,7 @@ class CentralGPUScheduler:
                         current_best_ms=self.board.current_best_ms,
                         min_gain_pct=self.min_gain_pct,
                     )
+                    published = bool(res.get("accepted"))
                     tel = res.setdefault("eval_telemetry", {})
                     tel.update(queue_wait_sec=round(queue_wait_sec, 3), cpu_precheck_sec=round(item.cpu_precheck_sec, 3))
                     if res.get("accepted") and res.get("probe_ms"):
@@ -772,7 +853,7 @@ class CentralGPUScheduler:
                             flush=True,
                         )
                     else:
-                        short_rej = str(rec.reject_reason or "").splitlines()[0][:120]
+                        short_rej = str(rec.reject_reason or "").partition("\n")[0][:120]
                         print(
                             f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} REJECTED] "
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",
@@ -785,6 +866,7 @@ class CentralGPUScheduler:
                                 role=req.role,
                                 target_scope=req.target_scope,
                                 accepted=rec.accepted,
+                                gpu_rejected=rec.seq_id in self.board.gpu_rejections,
                                 speedup_pct=rec.speedup_pct,
                                 after_tok_s=rec.after_tok_s,
                                 reject_reason=rec.reject_reason,
@@ -818,6 +900,11 @@ class CentralGPUScheduler:
                 fut.set_result(rec)
             except Exception as exc:
                 self.board.set_gpu_lock_state(locked=False, ready_queue_depth=self._ready_q.qsize())
+                if published or self.board.has_pending_publication(req.req_id):
+                    self.board.request_failure(f"Accepted publication interrupted, resume to recover: {exc}")
+                    if not fut.done():
+                        fut.set_exception(exc)
+                    continue
                 rec = self.board.record_attempt(
                     req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}",
                     measurement_terminal="interrupted" if isinstance(exc, InterruptedError) else "runtime_failed",
@@ -846,21 +933,18 @@ class CentralGPUScheduler:
         if getattr(self, "_stop_ev", None) is not None and self._stop_ev.is_set():
             return
         try:
-            b_dict = self.board.full_dict()
-            acc = list(b_dict.get("accepted_ledger") or [])
-            rej = list(b_dict.get("rejected_ledger") or [])
-            gpu_rej = [
-                r for r in rej
-                if str(r.get("apply_mode") or "") not in ("precheck_reject", "unit_test_reject", "syntax_reject")
-                and float(r.get("gpu_eval_sec") or 0.0) > 0.05
-            ]
+            with self.board._lock:
+                b_dict = self.board.full_dict()
+                acc = list(self.board.accepted_ledger)
+                gpu_rej = [r for r in self.board.rejected_ledger if r.seq_id in self.board.gpu_rejections]
+                no_gain = sum(t == "performance_rejected" for t in self.board.gpu_rejections.values())
             total_gpu = len(acc) + len(gpu_rej)
             wasted_pct = round(100.0 * len(gpu_rej) / max(1, total_gpu), 2)
 
             tier_counts = {"hot_fast": 0, "hot_graph": 0, "cold_restart": 0}
             for item in acc + gpu_rej:
-                am = str(item.get("apply_mode") or "")
-                rt = str((item.get("eval_telemetry") or {}).get("resolved_eval_tier") or "")
+                am = item.apply_mode
+                rt = str((item.eval_telemetry or {}).get("resolved_eval_tier") or "")
                 if rt == "hot_fast" or am == "hot_sched":
                     tier_counts["hot_fast"] += 1
                 elif rt == "cold_restart" or am == "structural_reload":
@@ -907,7 +991,7 @@ class CentralGPUScheduler:
                 "bottleneck_shares": {"kernel_pct": k_pct, "comm_pct": c_pct, "sched_graph_pct": sg_pct},
                 "total_gpu_trials": total_gpu,
                 "accepted_trials": len(acc),
-                "zero_gain_gpu_trials": len(gpu_rej),
+                "zero_gain_gpu_trials": no_gain,
                 "wasted_trial_pct": wasted_pct,
                 "tier_counts": tier_counts,
             }

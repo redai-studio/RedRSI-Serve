@@ -105,6 +105,12 @@ def _callables_semantically_identical(fn_a: Any, fn_b: Any) -> bool:
     )
 
 
+def _symbol_prefix(entry: Dict[str, str]) -> str:
+    # Production slots pass the exact path. A module-only bundle must keep its package.
+    path = entry.get("file_path")
+    return f"{path}::" if path else f"{entry['module_name']}:"
+
+
 def _wrap_callable_with_counter(fn: Any, sym_key: str) -> Any:
     """Wrap a pure Python function with a lightweight C-speed execution counter (tracks graph-capture + eager calls)."""
     if type(fn) in (classmethod, staticmethod):
@@ -260,9 +266,38 @@ def _call_recapture_all(mr: Any, scheduler: Any) -> bool:
 
 
 def _call_recapture_decode(mr: Any, scheduler: Any) -> bool:
+    # SGLang's elastic decode teardown resets the shared pool. Even without
+    # a draft worker, a captured prefill must not outlive that pool.
+    prefill = getattr(mr, "prefill_cuda_graph_runner", None)
+    if (prefill is not None and prefill is not getattr(mr, "eager_runner", None)
+            and getattr(getattr(mr, "server_args", None), "attention_backend", None) != "kunlun"):
+        return _call_recapture_all(mr, scheduler)
     if getattr(scheduler, "draft_worker", None) is not None:
         return _recapture_decode_graph_cleanly(mr, scheduler=scheduler)
     return _recapture_decode_graph_cleanly(mr)
+
+
+def _reset_graph_indices(runner: Any) -> None:
+    # SGLang coalesces input buffers across graph instances. Prefill and draft
+    # capture must not replay the previous request's pool indices or track mask.
+    reset = getattr(getattr(runner, "buffers", None), "reset_index_buffers", None)
+    if callable(reset):
+        reset()
+
+
+def _drop_draft_graphs(scheduler: Optional[Any], drop: Any) -> None:
+    # Target and draft share a capture pool. Retiring a previous generation
+    # after the new target has captured can invalidate its replay workspace.
+    worker = getattr(scheduler, "draft_worker", None)
+    draft = getattr(worker, "draft_worker", worker)
+    mr = getattr(draft, "draft_runner", None)
+    eager = getattr(mr, "eager_runner", None)
+    for runner in (getattr(mr, "prefill_cuda_graph_runner", None),
+                   getattr(draft, "cuda_graph_runner", None),
+                   getattr(draft, "cuda_graph_runner_for_draft_extend", None)):
+        if runner is not None and runner is not eager and hasattr(runner, "backend"):
+            _reset_graph_indices(runner)
+            drop(decode_runner=runner, eager_runner=eager)
 
 
 def _maybe_recapture_draft_worker_graphs(scheduler: Optional[Any]) -> None:
@@ -273,8 +308,13 @@ def _maybe_recapture_draft_worker_graphs(scheduler: Optional[Any]) -> None:
     dw = getattr(scheduler, "draft_worker", None)
     if dw is None:
         return
-    if hasattr(dw, "_capture_cuda_graphs"):
-        dw._capture_cuda_graphs()
+    capture = getattr(dw, "init_cuda_graphs", None) or getattr(dw, "_capture_cuda_graphs", None)
+    if callable(capture):
+        # The spec-v2 wrapper owns the placement scopes of the draft worker.
+        draft = getattr(dw, "draft_worker", dw)
+        _reset_graph_indices(getattr(draft, "cuda_graph_runner", None))
+        _reset_graph_indices(getattr(draft, "cuda_graph_runner_for_draft_extend", None))
+        capture()
         if "spec_draft" not in _LAST_GRAPH_STAGES:
             _LAST_GRAPH_STAGES.append("spec_draft")
 
@@ -310,6 +350,7 @@ def _recapture_decode_graph_cleanly(mr: Any, scheduler: Optional[Any] = None) ->
                 decode_runner=decode,
                 eager_runner=eager,
             )
+            _drop_draft_graphs(scheduler, drop_elastic_cuda_graph_state)
         mr.decode_cuda_graph_runner = None
         if want_disabled:
             mr.decode_cuda_graph_captured = False
@@ -360,12 +401,14 @@ def _recapture_code_graphs_cleanly(mr: Any, scheduler: Optional[Any] = None) -> 
         decode = getattr(mr, 'decode_cuda_graph_runner', None)
         had_decode = decode is not None and decode is not eager
         if prefill is not None and prefill is not eager:
+            _reset_graph_indices(prefill)
             drop_elastic_cuda_graph_state(decode_runner=prefill, eager_runner=eager)
         if had_decode:
             drop_elastic_cuda_graph_state(decode_runner=decode, eager_runner=eager)
         mr.prefill_cuda_graph_runner = eager
         if had_decode:
             mr.decode_cuda_graph_runner = None
+        _drop_draft_graphs(scheduler, drop_elastic_cuda_graph_state)
         if want_prefill:
             capture = capture_prefill_graph(model_runner=mr, eager_runner=eager)
             mr.prefill_cuda_graph_runner = capture.runner
@@ -380,19 +423,29 @@ def _recapture_code_graphs_cleanly(mr: Any, scheduler: Optional[Any] = None) -> 
         raise RuntimeError(f'Prefill/decode graph recapture failed; worker recovery required: {exc}') from exc
 
 
-def _write_rank0_status(cmd: Dict[str, Any], payload: Dict[str, Any]) -> None:
+def _write_status(cmd: Dict[str, Any], payload: Dict[str, Any]) -> None:
     status_file = cmd.get("status_file")
     if not status_file:
         return
     try:
         from sglang.srt.runtime_context import get_parallel
-        if get_parallel().tp_rank != 0:
-            return
+        parallel = get_parallel()
     except Exception:
-        pass
+        parallel = None
     try:
-        with open(str(status_file), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        if cmd.get("command_id"):
+            # One O_APPEND write per worker. The HTTP leader can finish before its peers.
+            row = dict(payload, action=cmd["action"], command_id=cmd["command_id"],
+                       generation=os.environ.get("OPEN_RSI_ENGINE_GENERATION"),
+                       run_dir=os.environ.get("OPEN_RSI_V12_CMD_DIR"),
+                       rank=getattr(parallel, "tp_rank", None), pp_rank=getattr(parallel, "pp_rank", 0),
+                       dp_rank=0 if getattr(parallel, "attn_dp_enabled", False)
+                       else (getattr(parallel, "dp_rank", None) or 0))
+            with open(status_file, "ab", buffering=0) as f:
+                f.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
+        elif not getattr(parallel, "tp_rank", 0):
+            with open(status_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
     except OSError:
         pass
 
@@ -473,6 +526,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
     try:
         for m_entry in modules_payload:
             mod_name = str(m_entry["module_name"])
+            sym_prefix = _symbol_prefix(m_entry) if cmd.get("modules") else f"{mod_name.rsplit('.', 1)[-1]}:"
             new_source = str(m_entry["new_source"])
             mod = sys.modules.get(mod_name)
             if mod is None:
@@ -506,7 +560,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
                             continue
                         if _callables_semantically_identical(prev_attr, attr_v):
                             continue
-                        sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}.{attr_k}"
+                        sym_tag = f"{sym_prefix}{name}.{attr_k}"
                         wrapped_attr = _wrap_callable_with_counter(attr_v, sym_tag)
                         try:
                             setattr(old_val, attr_k, wrapped_attr)
@@ -528,7 +582,7 @@ def _apply_hot_code(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
 
                 if _callables_semantically_identical(old_val, new_val):
                     continue
-                sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}"
+                sym_tag = f"{sym_prefix}{name}"
                 bound_val = _wrap_callable_with_counter(new_val, sym_tag)
                 mod.__dict__[name] = bound_val
                 rebound_symbols.append(sym_tag)
@@ -903,6 +957,7 @@ def _apply_hot_sched(scheduler: Any, cmd: Dict[str, Any]) -> Dict[str, Any]:
     attn_backend_rebuilt = False
     if (set(updates) & hot_attn_keys) and mr is not None and hasattr(mr, "init_attention_backends"):
         # Release existing CUDA graph references before re-binding attention backends
+        _reset_graph_indices(getattr(mr, "prefill_cuda_graph_runner", None))
         try:
             from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
                 drop_elastic_cuda_graph_state,
@@ -1039,8 +1094,10 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
     scheduler = controller.scheduler
     try:
         expected=os.environ.get('OPEN_RSI_ENGINE_GENERATION','')
-        if action!='ping' and expected and cmd.get('generation')!=expected:
-            _write_rank0_status(cmd,{'ok':False,'error':'Engine generation mismatch'})
+        wrong_owner = cmd.get("command_id") and (
+            not expected or cmd.get("run_dir") != os.environ.get("OPEN_RSI_V12_CMD_DIR"))
+        if wrong_owner or (expected and cmd.get("generation") != expected and action != "ping"):
+            _write_status(cmd,{'ok':False,'error':'Engine generation mismatch'})
             return False
         if action == "ping":
             mr = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
@@ -1055,7 +1112,7 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
                 "weight_gb": round(float(getattr(mr, "weight_load_mem_usage", 0.0) or 0.0), 2),
                 "decode_graph_captured": bool(getattr(mr, "decode_cuda_graph_captured", False)),
             }
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == 'operator_probe':
             from orsi_operator_probe import execute_operator_probe
@@ -1068,47 +1125,47 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
             result['probe_id']=cmd['probe_id']
             artifact=pathlib.Path(os.environ['OPEN_RSI_V12_CMD_DIR'])/f"operator_probe_{cmd['probe_id']}.{os.getpid()}.json"
             temporary=artifact.with_suffix('.tmp');temporary.write_text(json.dumps(result));temporary.replace(artifact)
-            _write_rank0_status(cmd,result)
+            _write_status(cmd,result)
             return not result.get('recovery_required',False)
         if action == "hot_code":
             _CALL_COUNTS.clear()
             _EAGER_CALL_COUNTS.clear()
             res = _apply_hot_code(scheduler, cmd)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == "hot_sched":
             res = _apply_hot_sched(scheduler, cmd)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return True
         if action == "reset_stats":
             for k_c in list(_EAGER_CALL_COUNTS.keys()):
                 _EAGER_CALL_COUNTS[k_c] = 0
-            _write_rank0_status(cmd, {"ok": True})
+            _write_status(cmd, {"ok": True})
             return True
         if action == "freeze_stats":
             _disable_call_counters()
-            _write_rank0_status(cmd, _collect_runtime_stats(scheduler))
+            _write_status(cmd, _collect_runtime_stats(scheduler))
             return True
         if action == "get_stats":
-            _write_rank0_status(cmd, _collect_runtime_stats(scheduler))
+            _write_status(cmd, _collect_runtime_stats(scheduler))
             return True
         if action == "revert":
             _CALL_COUNTS.clear()
             _EAGER_CALL_COUNTS.clear()
             res = _revert_active(scheduler)
-            _write_rank0_status(cmd, res)
+            _write_status(cmd, res)
             return bool(res['ok'])
         if action == "commit":
             if _GRAPH_DIRTY:
                 raise RuntimeError('Cannot commit while CUDA graphs require recovery')
             _ACTIVE_BACKUP = None
             _GRAPH_DIRTY = False
-            _write_rank0_status(cmd, {"ok": True, "committed": True})
+            _write_status(cmd, {"ok": True, "committed": True})
             return True
-        _write_rank0_status(cmd, {"ok": False, "error": f"Unknown action: {action}"})
+        _write_status(cmd, {"ok": False, "error": f"Unknown action: {action}"})
         return False
     except _ColdImportRequiredError as exc:
-        _write_rank0_status(cmd, {
+        _write_status(cmd, {
             "ok": False,
             "recovery_required": False,
             "server_untouched": True,
@@ -1122,7 +1179,7 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
             _revert_active(scheduler, recapture=False)
         except Exception:
             pass
-        _write_rank0_status(cmd, {"ok": False, "recovery_required": True,
+        _write_status(cmd, {"ok": False, "recovery_required": True,
                                  "error": f"{type(exc).__name__}: {exc}", "traceback": tb})
         return False
 

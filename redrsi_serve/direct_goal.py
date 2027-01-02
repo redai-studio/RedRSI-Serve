@@ -11,13 +11,14 @@ Strictly isolates Direct-Goal from RedRSI-Serve's system contributions:
 3. Runtime isolation: evaluated via cold black-box engine restarts against the same frozen `reference_pack.json`
    without Tier-1/2 weight-resident hot-swaps or Tier-3 IPC WeightCache.
 """
-import concurrent.futures
 import dataclasses
 import json
 import time
 import uuid
 
 from redrsi_serve.investigator import InvestigationToolbox
+from redrsi_serve.orchestration.workflow_helpers import wait_for_submission
+from redrsi_serve.source_control import published_source_dir
 from redrsi_serve.board import PatchRequest, FileEdit, CudaExtensionSpec
 
 
@@ -36,7 +37,11 @@ class DirectGoalRunner:
 
     def run_one_workflow_round(self, stop_ev):
         self.step += 1
-        snapshot = self.board.bare_snapshot_for_direct_goal(self.engine_dir)
+        with self.board._lock:
+            commit = self.board.current_commit
+            snapshot = self.board.bare_snapshot_for_direct_goal(self.engine_dir)
+        source_dir = published_source_dir(self.engine_dir, self.board.run_dir, commit)
+        snapshot['engine_dir'] = str(source_dir)
         snapshot['tool_arguments'] = {
             k: v for k, v in InvestigationToolbox.TOOL_ARGUMENTS.items() if k in _BARE_DIRECT_TOOLS
         }
@@ -81,7 +86,7 @@ class DirectGoalRunner:
                 }
             else:
                 result, _ = InvestigationToolbox(
-                    engine_dir=self.engine_dir,
+                    engine_dir=source_dir,
                     runtime_snapshot=snapshot,
                     micro_probe_fn=None,
                 ).execute_tool(tool_name, proposal.get('args') or {})
@@ -104,14 +109,10 @@ class DirectGoalRunner:
                 self.agent_id, 'global_coordinator', 'queued_gpu', req.hypothesis, req.target_scope,
                 think_sec=seconds, llm_tok_s=tokens_s,
             )
-            fut = self.scheduler.submit(req)
-            while True:
-                try:
-                    raw_rec = dataclasses.asdict(fut.result(timeout=5))
-                    break
-                except concurrent.futures.TimeoutError:
-                    if stop_ev.is_set() and fut.cancel():
-                        return
+            rec = wait_for_submission(self.scheduler.submit(req), stop_ev.is_set)
+            if rec is None:
+                return
+            raw_rec = dataclasses.asdict(rec)
             # Return only black-box evaluation outcome (strip RedRSI-Serve internal eval_telemetry)
             result = {
                 'accepted': raw_rec.get('accepted'),

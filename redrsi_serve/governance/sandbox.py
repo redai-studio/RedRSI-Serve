@@ -786,6 +786,8 @@ def verify_role_write_acl_and_hygiene(
             )
 
         target_fp = (engine_dir / rel).resolve()
+        if engine_dir.resolve() not in target_fp.parents:
+            return False, f"Edit #{idx+1}: target outside engine checkout: {rel}", {}
         if not target_fp.is_file():
             return False, f"Edit #{idx+1}: target file does not exist in engine: {rel}", {}
         if not ed.search_code or not ed.replace_code:

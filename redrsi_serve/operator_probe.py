@@ -8,7 +8,6 @@ as an engine patch; this module is not a security sandbox.
 from __future__ import annotations
 
 import ast
-import concurrent.futures
 import hashlib
 import importlib
 import json
@@ -80,16 +79,13 @@ def queued_probe_callback(
                 "stage_waterfall": snapshot.get("stage_waterfall"),
                 "hotspots": snapshot.get("hotspots"),
             }
+        from redrsi_serve.orchestration.workflow_helpers import wait_for_submission
+
         future = scheduler.submit_probe(agent_id, role, spec)
-        while True:
-            try:
-                return future.result(timeout=2)
-            except concurrent.futures.TimeoutError:
-                if stop_ev.is_set() or board.should_stop()[0]:
-                    # Running work must finish before its resident buffers can
-                    # be released; cancellation is only safe while queued.
-                    if future.cancel():
-                        return {"ok": False, "error": "Queued probe cancelled on stop"}
+        result = wait_for_submission(future, lambda: stop_ev.is_set() or board.should_stop()[0], timeout=2)
+        if result is None:
+            return {"ok": False, "error": "Queued probe cancelled on stop"}
+        return result
 
     return run
 

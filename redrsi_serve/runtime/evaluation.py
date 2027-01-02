@@ -108,6 +108,28 @@ def evaluate_full_batch(run_once) -> MeasurementReceipt:
     return evaluate(FullBatchBenchmark(), dispatch)
 
 
+def calibration_score(first, second) -> Tuple[float, float]:
+    """Pool timed trials by their objective denominator (batch drain or Agent P90 TTFT)."""
+    duration = first["latency_ms"] + second["latency_ms"]
+    work = sum(row["output_tok_s"] * row["latency_ms"] for row in (first, second))
+    return round(duration / 2.0, 2), round(work / duration, 2)
+
+
+def byte_exact_evidence(engine, reason: str, tokens, packed: bytes) -> Optional[bool]:
+    """Only a complete comparison can establish byte parity across all checked workloads."""
+    reference = getattr(engine, "golden_acc_tokens", None)
+    expected = getattr(engine, "golden_acc_bytes", None)
+    if not tokens or not packed or not reference or not expected:
+        return None
+    if tokens != reference or packed != expected:
+        return False
+    if getattr(engine, "agent_session_suite", None) is None:
+        return True
+    if reason.endswith("+multiturn_mm_golden_locked") or reason.startswith("Multimodal multi-turn golden HTTP failure:"):
+        return None
+    return reason.endswith("+multiturn_mm_byte_exact")
+
+
 class EngineEvaluationMixin:
     """Implements two-level lossless golden verification (Δp) and fixed-workload throughput sweeps."""
 
@@ -388,16 +410,19 @@ class EngineEvaluationMixin:
         mean_kl = sum(w_kl_terms) / len(w_kl_terms)
         return mean_p, p95_p, mean_kl
 
+    def _validate_frozen_reference(self) -> None:
+        ok, reason, _, _ = self._run_golden_accuracy(record_reference=False, allow_bf16_ulp=True)
+        (self.run_dir / 'reference_validation.json').write_text(json.dumps({
+            'ts': time.time(), 'passed': bool(ok), 'reason': reason,
+            'reference_pack_sha256': self.reference_pack_sha256,
+            'scope': 'frozen numerical screen; not end-task qualification'}, indent=2))
+        if not ok:
+            raise RuntimeError(f"Frozen numerical reference failed; no recalibration allowed: {reason}")
+
     def _lock_verified_golden_reference(self) -> None:
         if self.reference_pack:
             self.reference_pack_sha256 = load_pack(self, self.reference_pack)
-            ok, reason, _, _ = self._run_golden_accuracy(record_reference=False, allow_bf16_ulp=True)
-            (self.run_dir / 'reference_validation.json').write_text(json.dumps({
-                'ts': time.time(), 'passed': bool(ok), 'reason': reason,
-                'reference_pack_sha256': self.reference_pack_sha256,
-                'scope': 'frozen numerical screen; not end-task qualification'}, indent=2))
-            if not ok:
-                raise RuntimeError(f"Frozen numerical reference failed; no recalibration allowed: {reason}")
+            self._validate_frozen_reference()
             return
         self._tokenize_golden_texts_via_server()
         ok1, msg1, tok1, bytes1 = self._run_golden_accuracy(record_reference=True)

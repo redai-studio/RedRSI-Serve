@@ -16,6 +16,8 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.device_observer import DeviceTimeline
+from redrsi_serve.reference_pack import digest
+from redrsi_serve.publication import recover_publication
 from redrsi_serve.governance.contracts import (
     ActiveClaim,
     AttemptRecord,
@@ -65,6 +67,8 @@ class SharedOptimizationBoard:
         # full_dict(), agent snapshots and the policy inputs stay unchanged.
         self._observations: Dict[str, Any] = {}
         self._terminal_ids = set()
+        self._unlogged_terminal_ids = set()
+        self._publication = None
         self.device_timeline = DeviceTimeline(tp_size, self._lock)
 
         self.model_name = model_name
@@ -103,7 +107,10 @@ class SharedOptimizationBoard:
         self.in_flight_claims: Dict[str, ActiveClaim] = {}
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
+        # Coalesced consumers share seq_id, not req_id. Keep the terminal out of prompts.
+        self.gpu_rejections: Dict[int, str] = {}
         self._seen_fingerprints: Dict[str, str] = {}
+        self.measurement_inputs = dict  # Bound by the scheduler, after board construction.
 
         self.agent_live: Dict[str, Dict[str, Any]] = {}
         self.deepseek_live: Dict[str, Any] = {
@@ -131,11 +138,14 @@ class SharedOptimizationBoard:
         if not self.board_file.is_file():
             self._persist_unlocked()
 
-    def restore_from_existing(self) -> bool:
+    def restore_from_existing(self, *, require_same_topology: bool = False) -> bool:
         if not self.board_file.is_file():
             return False
         with self._lock:
             d = json.loads(self.board_file.read_text(encoding="utf-8"))
+            if require_same_topology and (d.get("tp_size") != self.tp_size
+                                          or d.get("topology_summary") != self.topology_summary):
+                raise ValueError("Cannot resume a measured baseline on a different topology")
             self._observations = dict(d.get("micro_metrics") or {})
             self.device_timeline.resume(self._observations.pop("gpu", {}), float(d.get("wall_sec") or 0.0),
                                         int(d.get("tp_size") or 0))
@@ -155,23 +165,56 @@ class SharedOptimizationBoard:
             self.hotspots = list(d.get("hotspots") or [])
             self.profiler_report = dict(d.get("profiler_report") or {})
             self.runtime_context = dict(d.get("runtime_context") or {})
+            self.workflow_evolution = dict(d.get("workflow_evolution") or {})
             self.consecutive_gpu_no_gain = int(d.get("consecutive_gpu_no_gain") or 0)
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
-            self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
-            self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
-            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
-            self._seq = max(all_seqs) if all_seqs else 0
-            for a in self.accepted_ledger:
-                self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
-            for r in self.rejected_ledger:
-                if not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
-                    self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for ag in (d.get("agents") or []):
                 aid = str(ag.get("agent_id") or "")
                 if aid:
                     self.agent_live[aid] = dict(ag)
+            incomplete = self._restore_ledger(d)
+            recover_publication(self, incomplete)
             self._persist_unlocked()
             return self.baseline_tok_s > 0
+
+    def _restore_ledger(self, snapshot):
+        """The snapshot owns aggregate counters. Replay only records newer than it."""
+        rows = {}
+        for row in (snapshot.get("accepted_ledger") or []) + (snapshot.get("rejected_recent") or []):
+            rows[row["seq_id"]] = (AttemptRecord(**row), None)
+        self._seq = max(rows, default=0)
+        journal = self.run_dir / "attempts.jsonl"
+        incomplete = b""
+        if journal.is_file():
+            with journal.open("rb") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        if line.endswith(b"\n"):
+                            raise
+                        incomplete = line
+                        break
+                    rec = AttemptRecord(**entry["attempt"])
+                    previous = rows.get(rec.seq_id)
+                    if previous and previous[0] != rec:
+                        raise ValueError(f"Conflicting attempt sequence {rec.seq_id}")
+                    rows[rec.seq_id] = (rec, entry.get("measurement_terminal", "unclassified"))
+
+        self._unlogged_terminal_ids = set(snapshot.get("unlogged_terminal_ids") or ())
+        self._terminal_ids = self._unlogged_terminal_ids.copy()
+        self._seen_fingerprints.clear()
+        self.accepted_ledger.clear()
+        self.rejected_ledger.clear()
+        self.gpu_rejections.clear()
+        for seq_id in sorted(rows):
+            rec, terminal = rows[seq_id]
+            if seq_id > self._seq:
+                self._apply_attempt_unlocked(rec, None, terminal)
+                continue
+            self._terminal_ids.add(rec.req_id)
+            self._index_attempt(rec, terminal)
+        return incomplete
 
     def set_environment_metadata(
         self,
@@ -284,6 +327,7 @@ class SharedOptimizationBoard:
             if req_id and req_id in self._terminal_ids:
                 return
             self._terminal_ids.add(req_id)
+            self._unlogged_terminal_ids.add(req_id)
             self.observe_counts("candidate_terminals", **{terminal: 1})
 
     def update_agent_status(
@@ -402,10 +446,20 @@ class SharedOptimizationBoard:
                 self.in_flight_claims.pop(target_scope, None)
                 self._persist_unlocked()
 
-    def check_duplicate(self, req: PatchRequest) -> Optional[str]:
-        fp = req.normalized_fingerprint()
+    def execution_key(self, req: PatchRequest) -> str:
+        """Bind the proposal to the published parent, never the tentative worker state."""
         with self._lock:
-            return self._seen_fingerprints.get(fp)
+            return digest((self.current_commit, self.current_launch, self.model_name,
+                           self.gpu_name, self.tp_size, self.measurement_inputs(),
+                           req.execution_fingerprint()))
+
+    def check_duplicate(self, req: PatchRequest) -> Optional[str]:
+        with self._lock:
+            return self._seen_fingerprints.get(self.execution_key(req))
+
+    def has_pending_publication(self, req_id):
+        pending = self._publication
+        return pending is not None and pending.data["request"]["req_id"] == req_id
 
     def record_attempt(
         self,
@@ -415,7 +469,7 @@ class SharedOptimizationBoard:
         apply_mode: str,
         after_ms: Optional[float] = None,
         after_tok_s: Optional[float] = None,
-        byte_exact_passed: bool = False,
+        byte_exact_passed: Optional[bool] = None,
         unit_test_passed: bool = True,
         gpu_eval_sec: float = 0.0,
         reject_reason: str = "",
@@ -423,21 +477,21 @@ class SharedOptimizationBoard:
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
         measurement_terminal: str = "",
+        _fingerprint: str = "",
     ) -> AttemptRecord:
         with self._lock:
-            self._seq += 1
             before_ms = self.current_best_ms
             before_tok = self.current_best_tok_s
             speedup_pct = 0.0
             if after_tok_s and before_tok > 0:
                 speedup_pct = round(((after_tok_s - before_tok) / before_tok) * 100.0, 2)
             elif after_ms and after_ms > 0 and before_ms > 0:
-                speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
+                speedup_pct = round(((before_ms - after_ms) / after_ms) * 100.0, 2)
 
-            fp = req.normalized_fingerprint()
+            fp = _fingerprint or self.execution_key(req)
             tel_dict = dict(eval_telemetry or {})
             rec = AttemptRecord(
-                seq_id=self._seq,
+                seq_id=self._seq + 1,
                 req_id=req.req_id,
                 agent_id=req.agent_id,
                 role=req.role,
@@ -458,81 +512,104 @@ class SharedOptimizationBoard:
                 git_commit=git_commit,
                 eval_telemetry=tel_dict,
             )
-            ag_info = self.agent_live.setdefault(
-                req.agent_id,
-                {
-                    "agent_id": req.agent_id,
-                    "role": req.role,
-                    "state": "idle",
-                    "detail": "",
-                    "target": "",
-                    "submissions": 0,
-                    "gpu_evals": 0,
-                    "accepts": 0,
-                    "consecutive_rejects": 0,
-                    "dead_path_hits": 0,
-                },
-            )
-            is_transient = (not accepted) and (
-                any(
-                    tok in rec.reject_reason
-                    for tok in (
-                        "Cold-restart rate gate",
-                        "unrecognized arguments: ----",
-                        "System stopped:",
-                        "Scheduler error:",
-                    )
-                )
-                or (
-                    apply_mode == "precheck_reject"
-                    and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
-                )
-            )
-            if not is_transient:
-                ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
-                if apply_mode != "precheck_reject":
-                    ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
-            if tel_dict.get("dead_code_warning"):
-                ag_info["dead_path_hits"] = int(ag_info.get("dead_path_hits") or 0) + 1
-
-            if accepted and after_ms is not None and after_tok_s is not None:
-                self.current_best_ms = round(after_ms, 2)
-                self.current_best_tok_s = round(after_tok_s, 2)
-                if git_commit:
-                    self.current_commit = git_commit
-                if updated_launch is not None:
-                    self.current_launch = dict(updated_launch)
-                self.accepted_ledger.append(rec)
-                self._seen_fingerprints[fp] = f"already accepted in #{rec.seq_id}"
-                self.consecutive_gpu_no_gain = 0
-                ag_info["accepts"] = int(ag_info.get("accepts") or 0) + 1
-                ag_info["consecutive_rejects"] = 0
-            else:
-                self.rejected_ledger.append(rec)
-                if not is_transient:
-                    self._seen_fingerprints[fp] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
-                if apply_mode != "precheck_reject" and not is_transient:
-                    self.consecutive_gpu_no_gain += 1
-                    ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
-            ag_info["win_rate_pct"] = round(
-                (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
-            )
-
             terminal = "accepted" if accepted else measurement_terminal or {
                 "compile_reject": "compile_failed",
                 "precheck_reject": "precheck_rejected",
                 "unit_test_reject": "unit_test_failed",
                 "runtime_error": "runtime_failed",
             }.get(apply_mode, "unclassified")
-            self.observe_candidate(req.req_id, terminal)
             # Keep the classification outside AttemptRecord: it feeds the next prompt.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req),
                                           "measurement_terminal": terminal}, ensure_ascii=False) + "\n")
 
+            self._apply_attempt_unlocked(rec, updated_launch, terminal)
             self._evaluate_stopping_unlocked()
             self._persist_unlocked()
             return rec
+
+    def _apply_attempt_unlocked(self, rec, updated_launch, terminal):
+        """Fold one journaled attempt into the live Board or a recovered snapshot."""
+        self._seq = max(self._seq, rec.seq_id)
+        accepted = rec.accepted
+        after_ms, after_tok_s, git_commit = rec.after_ms, rec.after_tok_s, rec.git_commit
+        ag_info = self.agent_live.setdefault(
+            rec.agent_id,
+            {
+                "agent_id": rec.agent_id,
+                "role": rec.role,
+                "state": "idle",
+                "detail": "",
+                "target": "",
+                "submissions": 0,
+                "gpu_evals": 0,
+                "accepts": 0,
+                "consecutive_rejects": 0,
+                "dead_path_hits": 0,
+            },
+        )
+        is_transient = self._index_attempt(rec, terminal)
+        gpu_rejection = self.gpu_rejections.get(rec.seq_id)
+        if not is_transient:
+            ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
+        if accepted or gpu_rejection:
+            ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
+        if gpu_rejection and rec.eval_telemetry.get("dead_code_warning"):
+            ag_info["dead_path_hits"] = int(ag_info.get("dead_path_hits") or 0) + 1
+
+        if accepted and after_ms is not None and after_tok_s is not None:
+            self.current_best_ms = round(after_ms, 2)
+            self.current_best_tok_s = round(after_tok_s, 2)
+            if git_commit:
+                self.current_commit = git_commit
+            if updated_launch is not None:
+                self.current_launch = dict(updated_launch)
+            self.consecutive_gpu_no_gain = 0
+            ag_info["accepts"] = int(ag_info.get("accepts") or 0) + 1
+            ag_info["consecutive_rejects"] = 0
+        elif gpu_rejection:
+            ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
+            if gpu_rejection == "performance_rejected":
+                self.consecutive_gpu_no_gain += 1
+        ag_info["win_rate_pct"] = round(
+            (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
+        )
+
+        self.observe_candidate(rec.req_id, terminal)
+        self._unlogged_terminal_ids.discard(rec.req_id)
+
+    def _index_attempt(self, rec, terminal):
+        """Use the same eligibility rules during execution and replay."""
+        is_transient = (not rec.accepted) and (
+            any(
+                tok in rec.reject_reason
+                for tok in (
+                    "Cold-restart rate gate",
+                    "unrecognized arguments: ----",
+                    "System stopped:",
+                    "Scheduler error:",
+                )
+            )
+            or (
+                rec.apply_mode == "precheck_reject"
+                and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
+            )
+        )
+        if rec.accepted and rec.after_ms is not None and rec.after_tok_s is not None:
+            self.accepted_ledger.append(rec)
+            self._seen_fingerprints[rec.fingerprint] = f"already accepted in #{rec.seq_id}"
+        else:
+            self.rejected_ledger.append(rec)
+            if terminal in ("dead_branch_rejected", "fast_probe_rejected", "wave_rejected",
+                            "accuracy_rejected", "full_slo_rejected", "performance_rejected"):
+                self.gpu_rejections[rec.seq_id] = terminal
+            elif (terminal in (None, "unclassified") and not is_transient and rec.gpu_eval_sec > 0
+                  and rec.apply_mode in ("hot_code", "hot_sched", "structural_reload")):
+                # Legacy attempts confirm a GPU trial but do not prove a formal no-gain verdict.
+                self.gpu_rejections[rec.seq_id] = "unclassified"
+            if not is_transient:
+                self._seen_fingerprints[rec.fingerprint] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
+        return is_transient
 
     def current_sol_ratio(self) -> float:
         with self._lock:
@@ -559,9 +636,11 @@ class SharedOptimizationBoard:
             self.stop_reason = reason
             self._persist_unlocked()
 
-    def finalize_shutdown(self) -> None:
+    def finalize_shutdown(self, llm_usage=None) -> None:
         """Late agent replies must not make a stopped controller look active."""
         with self._lock:
+            if isinstance(llm_usage, dict):
+                self.deepseek_live.update(llm_usage)
             self._shutdown_complete=True
             self.device_timeline.finish()
             for agent in self.agent_live.values():
@@ -644,6 +723,7 @@ class SharedOptimizationBoard:
                     hp for hp in all_py_hot
                     if any(_glob_matches(str(hp.get("file_path") or ""), g) for g in (ROLE_WRITE_ACLS.get(requesting_role, {}).get("allowed_file_globs") or []))
                 ][:14]
+            last_publish = self.accepted_ledger[-1].seq_id if self.accepted_ledger else 0
             snap_out: Dict[str, Any] = {
                 "model_name": self.model_name,
                 "gpu_name": self.gpu_name,
@@ -692,6 +772,11 @@ class SharedOptimizationBoard:
                     for r in self.rejected_ledger[-35:]
                     if "Cold-restart rate gate" not in r.reject_reason
                     and "unrecognized arguments: ----" not in r.reject_reason
+                    # These entries are prompt exclusions, not the historical ledger.
+                    and not (r.seq_id < last_publish and (
+                        self.gpu_rejections.get(r.seq_id) == "dead_branch_rejected"
+                        or (self.gpu_rejections.get(r.seq_id) in (None, "unclassified")
+                            and (r.eval_telemetry or {}).get("dead_code_warning"))))
                 ][-25:],
                 "your_allowed_acl": {
                     "engine_internal_only": self.engine_internal_only,
@@ -805,11 +890,18 @@ class SharedOptimizationBoard:
         tmp = self.board_file.with_suffix(".tmp")
         try:
             payload = self.full_dict()
+            # Cancellations and coalesced consumers have no physical attempt row.
+            if self._unlogged_terminal_ids:
+                payload["unlogged_terminal_ids"] = sorted(self._unlogged_terminal_ids)
             payload["micro_metrics"] = {**self._observations, "gpu": self.device_timeline.snapshot()}
             payload["micro_gate"] = gate_report(payload, payload["micro_metrics"],
                                                 final=getattr(self, "_shutdown_complete", False))
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.board_file)
+            pending = self._publication
+            if pending and self.accepted_ledger and pending.matches(self.accepted_ledger[-1]):
+                pending.path.unlink(missing_ok=True)
+                self._publication = None
         except OSError:
             self.observe_counts("control", board_write_errors=1)
         finally:
@@ -846,8 +938,8 @@ def gate_report(board, metrics, *, final):
     wall = gpu["wall_sec"]
     checks = {
         "card_time_conserved": abs(gpu["capacity_card_sec"] - sum(phases.values())) < 1e-5,
-        "llm_balanced": llm.get("logical_calls", 0) == llm.get("failed", 0) + llm.get("succeeded", 0),
-        "attempt_balance": attempts == llm.get("logical_calls", 0) + llm.get("retries", 0),
+        "llm_balanced": llm.get("logical_calls", 0) == sum(llm.get(k, 0) for k in ("failed", "succeeded", "interrupted")),
+        "attempt_balance": attempts + llm.get("unsent", 0) == llm.get("logical_calls", 0) + llm.get("retries", 0),
         "classified": not ends.get("unclassified"),
         "writes_ok": not control.get("board_write_errors"),
         "terminal_balance": submitted == sum(ends.values()) if final and submitted else None,

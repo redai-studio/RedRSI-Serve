@@ -44,11 +44,13 @@ def save_pack(engine, path):
     return document['sha256']
 
 
-def load_pack(engine, path):
+def load_pack(engine, path, *, expected_sha256=None):
     document = json.loads(pathlib.Path(path).read_text())
     data = document['payload']
     if document['sha256'] != digest(data) or data.get('schema') != 1:
         raise ValueError('Reference pack integrity/schema mismatch')
+    if expected_sha256 is not None and document['sha256'] != expected_sha256:
+        raise ValueError('Reference pack differs from the frozen search protocol')
     if digest(data['model_identity']) != digest(model_identity(engine.model_path)):
         raise ValueError('Reference pack belongs to different model metadata/weight manifest')
     contract = {'requests': engine.speed_requests, 'concurrency': engine.speed_concurrency,

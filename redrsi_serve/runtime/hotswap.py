@@ -47,9 +47,10 @@ from redrsi_serve.engine_taxonomy import (
 )
 from redrsi_serve.governance.contracts import GateVerdict, MeasurementReceipt, thaw
 from redrsi_serve.governance.gate import Gate
-from redrsi_serve.runtime.evaluation import evaluate_full_batch
+from redrsi_serve.runtime.evaluation import byte_exact_evidence, evaluate_full_batch
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
+from redrsi_serve.publication import Publication
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
 from redrsi_serve.runtime.hardware import (
@@ -89,6 +90,51 @@ class CandidateTransaction:
     result: Optional[Dict[str, Any]] = None
     committed_candidate: str = ""
     hot_commit_attempted: bool = False
+    publication: Optional[Publication] = None
+    byte_exact_passed: Optional[bool] = None
+
+
+def _sglang_ranks(cfg):
+    tp, pp, dp = (int(cfg.get(k) or 1) for k in ("tp_size", "pp_size", "dp_size"))
+    if cfg.get("enable_dp_attention") or int(cfg.get("attn_dp_size") or 1) > 1:
+        dp = 1  # attention DP is partitioned within the TP group
+    return {(d, p, t) for d in range(dp) for p in range(pp) for t in range(tp)}
+
+
+def _rank_result(cmd, workers, expected, transport_ok=True):
+    """Only a complete set of acknowledgements owned by this command may succeed."""
+    by_rank = {}
+    errors = []
+    for row in workers:
+        if not isinstance(row, dict):
+            errors.append("Malformed worker receipt")
+            continue
+        key = tuple(row.get(k) for k in ("dp_rank", "pp_rank", "rank"))
+        if not all(type(i) is int for i in key) or key not in expected or key in by_rank:
+            errors.append(f"Unexpected or duplicate rank {key}")
+            continue
+        if any(row.get(k) != cmd[k] for k in ("action", "command_id", "generation", "run_dir")):
+            errors.append(f"Stale or foreign receipt for rank {key}")
+            continue
+        by_rank[key] = row
+    missing = expected - by_rank.keys()
+    if missing:
+        errors.append(f"Missing rank receipts {sorted(missing)}")
+    ordered = [by_rank[k] for k in sorted(by_rank)]
+    bad = [row for row in ordered if row.get("ok") is not True or row.get("recovery_required")]
+    untouched = bool(ordered) and not errors and all(row.get("server_untouched") for row in ordered)
+    for row in bad:
+        errors.append(f"TP{row['rank']}: {row.get('error') or row.get('errors') or 'worker failed'}")
+    info = dict((bad or ordered or [{}])[0])
+    fields = ("rank", "dp_rank", "pp_rank", "ok", "error", "command_id", "generation")
+    if cmd["action"] == "ping":
+        fields += ("resolved_launch",)
+    info["rank_receipts"] = [{k: row.get(k) for k in fields} for row in ordered]
+    if errors or not transport_ok or not ordered:
+        info.update(ok=False, error="; ".join(errors) or "Transport failure",
+                    recovery_required=not untouched, server_untouched=untouched)
+        return False, info
+    return True, info
 
 
 class EngineHotSwapMixin:
@@ -101,9 +147,16 @@ class EngineHotSwapMixin:
         return bool(getattr(self, "_hook_supported", False) or (getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False)))
 
     def _send_hook_cmd(self, cmd: Dict[str, Any], timeout: float = 120.0) -> Tuple[bool, Dict[str, Any]]:
+        act = str(cmd.get("action") or "")
+        collective = act in {"hot_code", "hot_sched", "commit", "revert", "ping"}
+        if collective:
+            cmd = dict(cmd, generation=self._generation_id, run_dir=str(self.run_dir),
+                       command_id=secrets.token_hex(16))
         if getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False):
-            act = str(cmd.get("action") or "")
             resp = self._vllm_control(act, timeout=min(timeout, 65.0), **{k: v for k, v in cmd.items() if k != "action"})
+            if collective:
+                workers = resp.get("results") if isinstance(resp, dict) else None
+                return _rank_result(cmd, workers if isinstance(workers, list) else [], self._vllm_expected_ranks())
             if isinstance(resp, dict) and "results" in resp:
                 workers = [w for w in (resp.get("results") or []) if isinstance(w, dict)]
                 ok_all = bool(workers) and all(bool(w.get("ok")) for w in workers)
@@ -122,7 +175,7 @@ class EngineHotSwapMixin:
                 return ok_all, base_info
             return bool(isinstance(resp, dict) and resp.get("ok")), (resp if isinstance(resp, dict) else {})
 
-        nonce = int(time.time() * 1000000) % 2_000_000_000
+        nonce = secrets.randbelow(2_000_000_000)
         cmd_name = f"orsi_cmd_{nonce}.json"
         status_name = f"hook_status_{nonce}.json"
         cmd_p = self.run_dir / cmd_name
@@ -131,38 +184,54 @@ class EngineHotSwapMixin:
         cmd_json = json.dumps({**cmd, "status_file": str(status_p),'generation':self._generation_id}, ensure_ascii=False)
         cmd_p.write_text(cmd_json, encoding="utf-8")
 
+        def call_stage(port, overrides, host=None, remote=False):
+            deadline = time.monotonic() + timeout
+            kwargs = {"host": host} if host else {}
+            reply = _resolve_engine_hook('_http_json', _http_json)(
+                port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}},
+                timeout=timeout, admin=True, **kwargs)
+            updated = bool(reply) and (not isinstance(reply, list) or all(reply))
+            expected = _sglang_ranks({**self.launch_cfg, **overrides}) if collective else set()
+            # HTTP acknowledges the leader. Drain outstanding peers within the same deadline.
+            if remote:
+                path = shlex.quote(str(status_p))
+                left = max(0, deadline - time.monotonic())
+                wait = (f"n={int(left * 50)}; while [ $n -gt 0 ] && "
+                        f"[ $(wc -l < {path} 2>/dev/null || echo 0) -lt {len(expected)} ]; "
+                        "do sleep .02; n=$((n-1)); done; ") if expected else ""
+                raw = self._run_decode_ssh(
+                    f"{wait}cat {path} 2>/dev/null; rm -f {shlex.quote(str(cmd_p))} {path}",
+                    timeout=left + 10).stdout or ""
+            else:
+                while True:
+                    raw = status_p.read_text(encoding="utf-8") if status_p.is_file() else ""
+                    if raw.count("\n") >= len(expected) or (raw and not raw.endswith("\n")) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.005)
+            if collective:
+                try:
+                    workers = [json.loads(line) for line in raw.split("\n") if line]
+                except ValueError:
+                    workers = []
+                return _rank_result(cmd, workers, expected, updated)
+            info = json.loads(raw) if raw.strip() else {}
+            return bool(updated and info.get("ok")), info
+
         try:
             if not self.decode_host:
-                resp = _resolve_engine_hook('_http_json', _http_json)(self.port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True)
-                info = json.loads(status_p.read_text(encoding="utf-8")) if status_p.is_file() else {}
-                updated = bool(resp) and (all(resp) if isinstance(resp, list) else True)
-                return bool(updated and info.get("ok", False)), info
-
-            # 1P1D Mode: Stage command JSON on `decode_host` (<20ms via ControlMaster), then trigger P & D concurrently!
+                return call_stage(self.port, {})
             self._sync_rel_paths_to_decode(self.run_dir, [cmd_name])
-
-            def _call_p() -> Tuple[bool, Dict[str, Any]]:
-                resp_p = _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True, host="127.0.0.1")
-                info_p = json.loads(status_p.read_text(encoding="utf-8")) if status_p.is_file() else {}
-                ok_p = bool(resp_p) and (all(resp_p) if isinstance(resp_p, list) else True) and info_p.get("ok", False)
-                return bool(ok_p), info_p
-
-            def _call_d() -> Tuple[bool, Dict[str, Any]]:
-                resp_d = _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/set_internal_state", {"server_args": {"__orsi_cmd_nonce__": nonce}}, timeout=timeout, admin=True, host=self.decode_host)
-                r_st = self._run_decode_ssh(
-                    f"cat {shlex.quote(str(status_p))} 2>/dev/null; rm -f {shlex.quote(str(cmd_p))} {shlex.quote(str(status_p))}",
-                    timeout=10.0,
-                )
-                info_d = json.loads(r_st.stdout) if (r_st.stdout or "").strip().startswith("{") else {}
-                ok_d = bool(resp_d) and (all(resp_d) if isinstance(resp_d, list) else True) and info_d.get("ok", False)
-                return bool(ok_d), info_d
-
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_p = pool.submit(_call_p)
-                f_d = pool.submit(_call_d)
+                f_p = pool.submit(call_stage, self.prefill_port, self.prefill_overrides, "127.0.0.1")
+                f_d = pool.submit(call_stage, self.decode_port, self.decode_overrides, self.decode_host, True)
                 ok_p, info_p = f_p.result()
                 ok_d, info_d = f_d.result()
             merged_info = dict(info_d if not ok_d else info_p)
+            if collective:
+                merged_info["rank_receipts_by_stage"] = {"prefill": info_p["rank_receipts"],
+                                                         "decode": info_d["rank_receipts"]}
+                if not (ok_p and ok_d) and not (info_p.get("server_untouched") and info_d.get("server_untouched")):
+                    merged_info.update(ok=False, recovery_required=True, server_untouched=False)
             if cmd.get('action')=='hot_code':
                 merged_info['graph_stages_recaptured']=sorted(set(info_p.get('graph_stages_recaptured',[])+info_d.get('graph_stages_recaptured',[])))
                 merged_info['graph_stages_by_node']={'prefill':info_p.get('graph_stages_recaptured',[]),
@@ -246,6 +315,20 @@ class EngineHotSwapMixin:
         )
         return cls_res.tier == TIER_COLD_RESTART
 
+    def _invalidate_runtime(self):
+        self._server_dirty = True
+        self.slot.invalidate()
+        self.accepted_runtime_launch = {}
+        self.accepted_runtime_capabilities = {}
+        self.resident_buffer_rows = {}
+
+    def _read_resident_launch(self):
+        ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
+        if not self.slot.observe_sglang(ok, info):
+            self._invalidate_runtime()
+            raise RuntimeError("No consistent launch evidence for the current resident generation")
+        return info.get("resolved_launch_by_stage") or {"single": info["resolved_launch"]}, info
+
     def refresh_accepted_runtime_launch(self) -> None:
         if getattr(self, "disable_hot_runtime", False):
             self.accepted_runtime_launch = {"single": dict(self.launch_cfg)}
@@ -262,18 +345,15 @@ class EngineHotSwapMixin:
             return
         if not self._hook_supported:
             return
-        ok, info = self._send_hook_cmd({"action": "ping"}, timeout=10)
-        self.slot.observe_sglang(ok, info)
-        if ok:
-            self.accepted_runtime_launch = info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch") or {}}
-            self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
-                "single":info.get("execution_capabilities") or {}}
-            prefer_runtime_cuda_evidence(self.accelerator_profile,[d for stage in self.accepted_runtime_capabilities.values()
-                if isinstance(stage,dict) for d in stage.get('cuda_runtime_devices',[])])
-            self.resident_buffer_rows = info.get("resident_buffer_rows") or {}
+        self.accepted_runtime_launch, info = self._read_resident_launch()
+        self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
+            "single":info.get("execution_capabilities") or {}}
+        prefer_runtime_cuda_evidence(self.accelerator_profile,[d for stage in self.accepted_runtime_capabilities.values()
+            if isinstance(stage,dict) for d in stage.get('cuda_runtime_devices',[])])
+        self.resident_buffer_rows = info.get("resident_buffer_rows") or {}
 
     def is_effective_noop(self, req: PatchRequest) -> bool:
-        if req.all_edits() or req.env_updates or req.cuda_extension:
+        if getattr(self, "_server_dirty", False) or req.all_edits() or req.env_updates or req.cuda_extension:
             return False
         checks = []
         stages = self.accepted_runtime_launch
@@ -321,6 +401,7 @@ class EngineHotSwapMixin:
 
     def _finish_candidate(self, tx, result):
         self._active_candidate = None
+        result["byte_exact_passed"] = tx.byte_exact_passed
         tx.result = result
         self._finish_phases(result)
         req = tx.update.request
@@ -334,8 +415,27 @@ class EngineHotSwapMixin:
 
     def _restore(self, tx, *, dirty=None, revert_hook=True):
         self._eval_phase("rollback")
-        self._restore_candidate(tx.saved, tx.update.request, tx.update.sources, tx.committed_candidate)
+        if tx.publication:
+            # The Git process can move HEAD before returning a status.
+            tx.publication.inspect_head()
+            if tx.publication.head != tx.publication.data["parent"]:
+                tx.committed_candidate = tx.publication.head
+        self._restore_candidate(tx.saved, tx.update.request, tx.update.sources, tx.committed_candidate,
+                                reset_index=tx.publication is not None)
+        if tx.publication:
+            tx.publication.path.unlink(missing_ok=True)
         self.slot.rollback(dirty=tx.update.restart if dirty is None else dirty, revert_hook=revert_hook)
+        # A revert acknowledgement alone does not identify the restored settings.
+        previous = getattr(self, "accepted_runtime_launch", {})
+        if (previous and tx.update.launch_keys and revert_hook and not self._server_dirty
+                and self.engine_kind == "sglang" and self._hook_supported):
+            try:
+                observed, _ = self._read_resident_launch()
+                if any(observed.get(stage, {}).get(key) != cfg.get(key)
+                       for stage, cfg in previous.items() for key in tx.update.launch_keys):
+                    self._invalidate_runtime()
+            except Exception:
+                self._invalidate_runtime()
 
     def rollback(self, tx: CandidateTransaction):
         """Discard a prepared or locally verified candidate without publishing it."""
@@ -351,7 +451,7 @@ class EngineHotSwapMixin:
         }
         if tx.receipt is not None:
             result.update(after_ms=tx.receipt.metrics["latency_ms"], after_tok_s=tx.receipt.metrics["output_tok_s"],
-                          byte_exact_passed=True, unit_test_passed=True, eval_telemetry=tx.telemetry)
+                          unit_test_passed=True, eval_telemetry=tx.telemetry)
         return self._finish_candidate(tx, result)
 
     def prepare(self, req: PatchRequest, candidate_sources) -> CandidateTransaction:
@@ -373,30 +473,31 @@ class EngineHotSwapMixin:
         tx = self._active_candidate = CandidateTransaction(update, saved, started)
         prior_recovery_sec = 0.0
         try:
+            # A restarted parent imports from disk, including any staged source.
+            if self._server_dirty and not update.restart:
+                rec_t0 = time.monotonic()
+                self._eval_phase("recover_accepted_service")
+                self.ensure_accepted_service()
+                prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
+                tx.started = time.monotonic()  # Recovery belongs to the previous candidate.
+
             self._eval_phase("apply_files_and_unit_test")
             error = self._stage_candidate(req, sources)
             if error:
                 self._restore(tx, dirty=self._server_dirty, revert_hook=False)
                 self._finish_candidate(tx, {
                     "accepted": False, "apply_mode": "unit_test_reject",
-                    "unit_test_passed": False, "byte_exact_passed": False,
+                    "unit_test_passed": False,
                     "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": error,
                 })
                 return tx
-
-            if self._server_dirty and not update.restart:
-                rec_t0 = time.monotonic()
-                self._eval_phase("recover_accepted_service")
-                self.slot.recover()
-                prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
-                tx.started = time.monotonic()  # Recovery belongs to the previous candidate.
 
             failure = self.slot.apply(update, saved.files)
             if failure:
                 self._restore(tx, dirty=failure.recovery_required, revert_hook=not failure.server_untouched)
                 result = {
                     "measurement_terminal": "apply_failed", "accepted": False, "apply_mode": update.mode,
-                    "unit_test_passed": True, "byte_exact_passed": False,
+                    "unit_test_passed": True,
                     "gpu_eval_sec": round(time.monotonic() - tx.started, 2), "reject_reason": failure.reason,
                 }
                 if failure.server_untouched is not None:
@@ -430,7 +531,7 @@ class EngineHotSwapMixin:
         tx.verdict = verdict
         result = {
             "measurement_terminal": verdict.terminal, "accepted": False, "apply_mode": tx.update.mode,
-            "unit_test_passed": True, "byte_exact_passed": verdict.terminal != "accuracy_rejected",
+            "unit_test_passed": True,
             "gpu_eval_sec": round(elapsed, 2), "reject_reason": verdict.reason,
             "eval_telemetry": telemetry,
         }
@@ -453,9 +554,10 @@ class EngineHotSwapMixin:
         try:
             self._eval_phase("accuracy")
             # Step 3: Parallel fixed-reference accuracy gate.
-            acc_ok, acc_reason, _, _ = self._run_golden_accuracy(
+            acc_ok, acc_reason, tokens, packed = self._run_golden_accuracy(
                 record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(req)
             )
+            tx.byte_exact_passed = byte_exact_evidence(self, acc_reason, tokens, packed)
             if not acc_ok:
                 verdict = GateVerdict(False, f"Lossless accuracy gate failed: {acc_reason}", "accuracy_rejected")
                 return self._reject(tx, verdict, {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms})
@@ -620,33 +722,54 @@ class EngineHotSwapMixin:
         try:
             self._eval_phase("commit")
             cand_tok_s = tx.receipt.metrics["output_tok_s"]
+            tel = tx.telemetry
+            needs_ack = not tx.update.restart and self._has_hot_code_channel()
+            result = {
+                "accepted": True, "apply_mode": tx.update.mode,
+                "unit_test_passed": True, "byte_exact_passed": tx.byte_exact_passed,
+                "after_ms": tx.receipt.metrics["latency_ms"], "after_tok_s": cand_tok_s,
+                "probe_ms": tel["probe_ms"] if tel["probe_ms"] > 0 else self.best_probe_ms,
+                "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
+                "updated_launch": dict(self.launch_cfg), "eval_telemetry": tel,
+            }
+            board = getattr(self, "_publication_board", None)
+            if board is not None and (self.engine_dir / ".git").exists():
+                self._require_clean_index()
+                tx.publication = Publication.begin(board, self, tx, result, needs_ack)
             commit_sha = self._git_commit_accepted(tx.update.request, cand_tok_s)
             if commit_sha != tx.saved.head:
                 tx.committed_candidate = commit_sha
-            if not tx.update.restart and self._has_hot_code_channel():
+            result["git_commit"] = commit_sha
+            if needs_ack:
                 tx.hot_commit_attempted = True
                 self.slot.commit()
+            if tx.publication:
+                result["gpu_eval_sec"] = round(time.monotonic() - tx.started, 2)
+                tx.publication.confirm(board)
             self._server_dirty = False
-            tel = tx.telemetry
-            if tel["probe_ms"] > 0:
-                self.best_probe_ms = tel["probe_ms"]
+            self.best_probe_ms = result["probe_ms"]
             if tel.get("wave_ms", 0) > 0:
                 self.best_wave_ms = min(tel["best_wave_ms"], tel["wave_ms"])
-            with contextlib.suppress(Exception):
+            try:
                 self.refresh_accepted_runtime_launch()
-            result = {
-                "accepted": True, "apply_mode": tx.update.mode,
-                "unit_test_passed": True, "byte_exact_passed": True,
-                "after_ms": tx.receipt.metrics["latency_ms"], "after_tok_s": cand_tok_s,
-                "probe_ms": self.best_probe_ms, "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
-                "git_commit": commit_sha, "updated_launch": dict(self.launch_cfg), "eval_telemetry": tel,
-            }
+            except Exception as exc:
+                # Publication is already final. Invalidate observations, never undo the commit.
+                self._invalidate_runtime()
+                tel["runtime_refresh_error"] = type(exc).__name__
+            result["gpu_eval_sec"] = round(time.monotonic() - tx.started, 2)
         except Exception as exc:
             return self._failed_candidate(tx, exc)
         return self._finish_candidate(tx, result)
 
     def _failed_candidate(self, tx, exc):
         failed_phase = self._phase_name
+        if failed_phase == "recover_accepted_service":
+            return self._finish_candidate(tx, {
+                "accepted": False, "apply_mode": tx.update.mode,
+                "measurement_terminal": "interrupted" if isinstance(exc, InterruptedError) else "runtime_failed",
+                "reject_reason": f"Parent recovery failed before staging: {str(exc)[:180]}",
+                "gpu_eval_sec": 0.0,
+            })
         server_alive = False
         if not tx.update.restart:
             with contextlib.suppress(Exception):
@@ -670,7 +793,6 @@ class EngineHotSwapMixin:
             "accepted": False,
             "apply_mode": tx.update.mode,
             "unit_test_passed": True,
-            "byte_exact_passed": False,
             "gpu_eval_sec": round(time.monotonic() - tx.started, 2),
             "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
             "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,

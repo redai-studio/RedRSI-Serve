@@ -51,8 +51,10 @@ from redrsi_serve.engine_taxonomy import (
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
+from redrsi_serve.publication import restore_files
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
+from redrsi_serve.runtime.evaluation import calibration_score
 from redrsi_serve.runtime.hardware import (
     _ADMIN_KEY,
     _DECODE_ONLY_KEYS,
@@ -654,8 +656,7 @@ class EngineWorkspaceMixin:
                 self.best_wave_ms = round((w1["latency_ms"] + w2["latency_ms"]) / 2.0, 2)
             m1 = sample('full_1',self._run_speed_once)
             m2 = sample('full_2',self._run_speed_once)
-            base_ms = round((m1["latency_ms"] + m2["latency_ms"]) / 2.0, 2)
-            base_tok_s = round((m1["output_tok_s"] + m2["output_tok_s"]) / 2.0, 2)
+            base_ms, base_tok_s = calibration_score(m1, m2)
             e2e_p50_ms=round((m1["e2e_p50_ms"]+m2["e2e_p50_ms"])/2,1)
 
         if collect_profile:
@@ -703,67 +704,48 @@ class EngineWorkspaceMixin:
             "launch": dict(self.launch_cfg),
         }
 
-    def resume_workspace_and_start(self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0) -> Dict[str, Dict[str, Any]]:
-        self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
-        if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
-            sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
-            if sr_patch.get("patched_files") and (self.engine_dir / ".git").exists():
-                subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
-                subprocess.run(
-                    ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
-                    cwd=self.engine_dir,
-                    check=False,
-                    capture_output=True,
-                )
-        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
-            base_opt = apply_base_engine_optimizations(
-                self.engine_dir,
-                engine_kind=self.engine_kind,
-                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
-            )
-            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
-                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
-                subprocess.run(
-                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
-                    cwd=self.engine_dir,
-                    check=False,
-                    capture_output=True,
-                )
-        self._install_hot_hook_shim()
-        if self.decode_host or self.peer_hosts:
-            self._prepare_peer_nodes_workspace()
-        cli_schema = self.extract_cli_schema()
-        self._cli_schema_cache = dict(cli_schema)
-        self.launch_cfg = self._build_default_launch_cfg(cli_schema)
-        self._start_async_checkpoint_page_cache_prewarm()
-        if saved_launch:
-            self.launch_cfg.update({k: v for k, v in saved_launch.items() if not str(k).startswith("_")})
+    def resume_workspace_and_start(
+        self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0, *,
+        expected_commit: str, expected_sha256: Optional[str], golden_sha256: str = "",
+    ) -> Dict[str, Dict[str, Any]]:
+        # The accepted revision already includes all preparation patches.
+        if not expected_commit or not (self.engine_dir / ".git").exists() or self.current_git_head() != expected_commit:
+            raise ValueError("Engine HEAD differs from the published commit")
+        if subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=self.engine_dir, capture_output=True).returncode:
+            raise ValueError("Cannot resume with uncommitted engine changes")
+        self.launch_cfg = {k: v for k, v in saved_launch.items() if not str(k).startswith("_")}
         acc_snap = self.engine_dir / "orsi_accepted_launch.json"
         if acc_snap.is_file():
             loaded_acc = json.loads(acc_snap.read_text(encoding="utf-8"))
-            self.launch_cfg.update({k: v for k, v in loaded_acc.items() if not str(k).startswith("_")})
+            if {k: v for k, v in loaded_acc.items() if not str(k).startswith("_")} != self.launch_cfg:
+                raise ValueError("Accepted launch differs from the board")
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         if stage_snap.is_file():
             st_obj = json.loads(stage_snap.read_text(encoding="utf-8"))
             self.prefill_overrides = dict(st_obj.get("prefill") or {})
             self.decode_overrides = dict(st_obj.get("decode") or {})
             self.env_overrides = {str(k): str(v) for k, v in (st_obj.get("env") or {}).items()}
+        self.reference_pack_sha256 = load_pack(self, self.reference_pack, expected_sha256=expected_sha256)
+        if not expected_sha256 and hashlib.sha256(self.golden_acc_bytes).hexdigest()[:16] != golden_sha256:
+            raise ValueError("Reference differs from the original bootstrap")
+        self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
+        self._install_hot_hook_shim()
+        if self.decode_host or self.peer_hosts:
+            self._prepare_peer_nodes_workspace()
+        cli_schema = self.extract_cli_schema()
+        self._cli_schema_cache = dict(cli_schema)
+        self._start_async_checkpoint_page_cache_prewarm()
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
             self.engine_dir,
             vendor=str(self.accelerator_profile.get("vendor") or ""),
             language_only=bool(self.launch_cfg.get("language_only", True)),
         )
-        self._build_deterministic_inputs()
         with runtime_span(self, "resume_service"):
             self.start_or_restart_server()
         with runtime_span(self, "reference"):
-            self._lock_verified_golden_reference()
-        if saved_probe_ms > 0:
-            self.best_probe_ms = saved_probe_ms
-        else:
-            with runtime_span(self, "fast_probe"):
-                self.best_probe_ms = self._run_probe_once()["latency_ms"]
+            self._validate_frozen_reference()
+        self.best_probe_ms = saved_probe_ms
         self.refresh_accepted_runtime_launch()
         with runtime_span(self, "refresh_profile"):
             self.profiler_report = self.collect_fast_profile_detailed()
@@ -923,23 +905,10 @@ class EngineWorkspaceMixin:
                     return f"Unit test failed:\n{comb_ut.strip()[-420:]}"
         return None
 
-    def _restore_candidate(self, saved: WorkspaceSnapshot, req, sources_map, committed_candidate) -> None:
-        if committed_candidate:
-            # Preserve the failed candidate for audit without promoting it
-            # on the accepted branch. CAS protects an externally moved HEAD.
-            ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
-            subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
-            subprocess.run(['git','update-ref','HEAD',saved.head,committed_candidate],
-                           cwd=self.engine_dir,check=True,capture_output=True)
-            owned_paths=sorted(set(sources_map)|{p.name for p in saved.metadata})
-            subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
-        for fp, raw_b in saved.files.items():
-            fp.write_bytes(raw_b)
-        for fp, raw_b in saved.metadata.items():
-            if raw_b is None:
-                fp.unlink(missing_ok=True)
-            else:
-                fp.write_bytes(raw_b)
+    def _restore_candidate(self, saved: WorkspaceSnapshot, req, sources_map, committed_candidate, *, reset_index=False) -> None:
+        root = self.engine_dir.resolve()
+        restore_files(root, saved.head, req.req_id, {**saved.files, **{root / p.name: raw for p, raw in saved.metadata.items()}},
+                      committed_candidate, reset_index=reset_index)
         if (self.decode_host or self.peer_hosts) and sources_map:
             with contextlib.suppress(Exception):
                 self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
@@ -948,13 +917,18 @@ class EngineWorkspaceMixin:
         self.prefill_overrides = dict(saved.prefill)
         self.decode_overrides = dict(saved.decode)
 
-    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+    def _require_clean_index(self) -> None:
         # The evaluator owns an isolated worktree. Never absorb bytecode,
         # compiler caches, logs, or somebody else's staged work into a win.
         staged = subprocess.run(['git','diff','--cached','--name-only'],cwd=self.engine_dir,
                                 capture_output=True,text=True,check=True)
         if staged.stdout.strip():
             raise RuntimeError('Refusing acceptance with pre-existing staged changes')
+
+    def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
+        pending = getattr(getattr(self, "_active_candidate", None), "publication", None)
+        if not pending:
+            self._require_clean_index()
         launch_snap = self.engine_dir / "orsi_accepted_launch.json"
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         snapshots=[launch_snap,stage_snap]
@@ -979,9 +953,14 @@ class EngineWorkspaceMixin:
                 diff.check_returncode()
             if diff.returncode==1:
                 msg = f"[{req.role}] {req.target_scope} -> {tok_s:.1f} tok/s: {req.hypothesis[:72]}"
-                subprocess.run(['git','commit','-m',msg],cwd=self.engine_dir,capture_output=True,check=True)
-            return self.current_git_head()
+                command = ["git", "commit", "-m", msg]
+                if pending:
+                    command.extend(["-m", pending.data["marker"]])
+                subprocess.run(command, cwd=self.engine_dir, capture_output=True, check=True)
+            return pending.inspect_head() if pending else self.current_git_head()
         except Exception:
+            if pending:
+                raise  # The transaction restores the index after checking HEAD ownership.
             subprocess.run(['git','reset','HEAD','--',*paths],cwd=self.engine_dir,capture_output=True,check=True)
             for path,content in before.items():
                 if content is None:path.unlink(missing_ok=True)

@@ -8,7 +8,7 @@ backward compatibility.
 from __future__ import annotations
 
 import ast
-import concurrent.futures
+import inspect
 import json
 import pathlib
 import re
@@ -35,10 +35,12 @@ from redrsi_serve.board import (
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.investigator import (
     InvestigationBudget,
+    _USAGE_FIELDS,
     InvestigationToolbox,
     NativeReActInvestigator,
     TaskNotesManager,
 )
+from redrsi_serve.orchestration.llm_client import _validate_workflow_fields
 from redrsi_serve.orchestration.workflow_helpers import (
     ENGINE_SUBTRACKS,
     ThreadSafeTaskNotes,
@@ -51,7 +53,9 @@ from redrsi_serve.orchestration.workflow_helpers import (
     load_universal_workflow_policy,
     parse_inspect_targets,
     summarize_board_breakers_and_ortho,
+    wait_for_submission,
 )
+from redrsi_serve.source_control import published_source_dir
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
 
 
@@ -109,7 +113,7 @@ class ParallelNestedWorkflowRunner:
         eng_kind = str(getattr(self.scheduler.engine, "engine_kind", "sglang") or "sglang")
         model_path = getattr(self.scheduler.engine, "model_path", pathlib.Path("."))
         dig = build_target_digest(
-            engine_dir=self.engine_dir,
+            engine_dir=published_source_dir(self.engine_dir, self.board.run_dir, current_commit),
             engine_type=eng_kind,
             model_cfg={"path": str(model_path)},
             immutable_keys=list(IMMUTABLE_LAUNCH_KEYS),
@@ -120,13 +124,14 @@ class ParallelNestedWorkflowRunner:
         return dig
 
     def _discover_seed_files(self, snap: Dict[str, Any]) -> List[str]:
+        source_dir = published_source_dir(self.engine_dir, self.board.run_dir, snap["current_commit"])
         vendor = str((snap.get("accelerator_profile") or {}).get("vendor") or "")
         lang_only = bool((snap.get("current_launch") or {}).get("language_only", True))
         acl_globs = ROLE_WRITE_ACLS[self.role]["allowed_file_globs"]
         found: List[str] = []
 
         for rel in self.explicit_files:
-            if (self.engine_dir / rel).is_file() and rel not in found:
+            if (source_dir / rel).is_file() and rel not in found:
                 found.append(rel)
 
         # Runtime-instantiated classes outrank static import candidates. Shared
@@ -139,14 +144,14 @@ class ParallelNestedWorkflowRunner:
                 rel=str(pathlib.Path(item.get("source_file") or "").resolve().relative_to(self.engine_dir.resolve()))
             except ValueError:
                 continue
-            if (self.engine_dir/rel).is_file() and rel not in found and any(_glob_matches(rel,g) for g in acl_globs):
+            if (source_dir/rel).is_file() and rel not in found and any(_glob_matches(rel,g) for g in acl_globs):
                 found.append(rel)
 
         for hp in snap.get("profiler_verified_python_hotpaths") or []:
             rel = str(hp.get("file_path") or "")
             if (
                 rel
-                and (self.engine_dir / rel).is_file()
+                and (source_dir / rel).is_file()
                 and not is_foreign_or_unused_file(rel, vendor=vendor, language_only=lang_only)
                 and any(_glob_matches(rel, g) for g in acl_globs)
                 and rel not in found
@@ -162,7 +167,7 @@ class ParallelNestedWorkflowRunner:
         for rel in role_list:
             if (
                 rel
-                and (self.engine_dir / rel).is_file()
+                and (source_dir / rel).is_file()
                 and not is_foreign_or_unused_file(rel, vendor=vendor, language_only=lang_only)
                 and rel not in found
             ):
@@ -174,10 +179,11 @@ class ParallelNestedWorkflowRunner:
         imp_out: Dict[str, Any],
     ) -> Tuple[PatchRequest, List[str]]:
         """Convert workflow `Implement` JSON (`launch_overrides` / `env_overrides` / `search_replace_blocks` / `edits`) into `PatchRequest`."""
+        _validate_workflow_fields(imp_out)
         fleet_notes: List[str] = []
         if self.role == "global_coordinator" and self.team_mgr is not None:
             raw_fa = imp_out.get("fleet_actions")
-            if isinstance(raw_fa, list) and raw_fa:
+            if raw_fa:
                 fleet_notes = self.team_mgr.apply_coordinator_fleet_actions(raw_fa)
 
         cur_launch = dict(self.board.current_launch or {})
@@ -186,32 +192,28 @@ class ParallelNestedWorkflowRunner:
         raw_lo = imp_out.get("launch_overrides") or imp_out.get("launch_updates") or {}
         launch_updates = {
             str(k): v
-            for k, v in (raw_lo.items() if isinstance(raw_lo, dict) else [])
+            for k, v in raw_lo.items()
             if not (str(k) in cur_launch and cur_launch.get(str(k)) == v)
         }
 
         raw_eo = imp_out.get("env_overrides") or imp_out.get("env_updates") or {}
         env_updates = {
             str(k): (None if v is None else str(v))
-            for k, v in (raw_eo.items() if isinstance(raw_eo, dict) else [])
+            for k, v in raw_eo.items()
             if not (str(k) in cur_env and cur_env.get(str(k)) == str(v))
         }
 
-        p_launch = imp_out.get("prefill_launch_updates") if isinstance(imp_out.get("prefill_launch_updates"), dict) else {}
-        d_launch = imp_out.get("decode_launch_updates") if isinstance(imp_out.get("decode_launch_updates"), dict) else {}
+        p_launch = imp_out.get("prefill_launch_updates", {})
+        d_launch = imp_out.get("decode_launch_updates", {})
 
         parsed_edits: List[FileEdit] = []
         raw_blocks = imp_out.get("search_replace_blocks") or imp_out.get("edits") or []
-        if isinstance(raw_blocks, list):
-            for blk in raw_blocks:
-                if not isinstance(blk, dict):
-                    continue
-                fp = str(blk.get("file") or blk.get("file_path") or blk.get("path") or "").strip()
-                sym = str(blk.get("symbol") or blk.get("symbol_name") or "").strip()
-                sc = str(blk.get("search") or blk.get("search_code") or "")
-                rc = str(blk.get("replace") or blk.get("replace_code") or "")
-                if fp and (sc or rc):
-                    parsed_edits.append(FileEdit(file_path=fp, symbol_name=sym, search_code=sc, replace_code=rc))
+        for blk in raw_blocks:
+            fp = (blk.get("file") or blk.get("file_path") or blk.get("path") or "").strip()
+            sym = (blk.get("symbol") or blk.get("symbol_name") or "").strip()
+            sc = blk.get("search") or blk.get("search_code") or ""
+            rc = blk.get("replace") or blk.get("replace_code") or ""
+            parsed_edits.append(FileEdit(file_path=fp, symbol_name=sym, search_code=sc, replace_code=rc))
 
         if not parsed_edits and str(imp_out.get("file_path") or "").strip():
             parsed_edits.append(
@@ -225,7 +227,7 @@ class ParallelNestedWorkflowRunner:
 
         cuda_ext_obj: Optional[CudaExtensionSpec] = None
         raw_ce = imp_out.get("cuda_extension")
-        if isinstance(raw_ce, dict) and (str(raw_ce.get("cuda_source") or "").strip() or str(raw_ce.get("cpp_source") or "").strip()):
+        if raw_ce is not None:
             cuda_ext_obj = CudaExtensionSpec(
                 ext_name=str(raw_ce.get("ext_name") or f"orsi_{self.role}_{uuid.uuid4().hex[:4]}").strip(),
                 cuda_source=str(raw_ce.get("cuda_source") or ""),
@@ -279,23 +281,29 @@ class ParallelNestedWorkflowRunner:
         reasoning_effort: str = "medium",
     ) -> Tuple[Dict[str, Any], float, float]:
         start = time.monotonic()
+        call = self.llm.chat_json_with_stats
+        options = dict(temperature=temperature, timeout=timeout, max_tokens=max_tokens,
+                       reasoning_effort=reasoning_effort, agent_id=self.agent_id, board=self.board)
+        # Select legacy keyword support before issuing a potentially billable request.
         try:
-            return self.llm.chat_json_with_stats(
-                sys_p,
-                user_p,
-                temperature=temperature,
-                timeout=timeout,
-                max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort,
-                agent_id=self.agent_id,
-                board=self.board,
-            )
-        except TypeError:
-            return self.llm.chat_json_with_stats(sys_p, user_p, temperature=temperature, timeout=timeout)
+            params = inspect.signature(call).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params and "frontload_reasoning" in params and stage in ("investigate", "analyze", "implement", "fused"):
+            options["frontload_reasoning"] = True
+        if params is not None and not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            options = {k: v for k, v in options.items() if k in params}
+        try:
+            return call(sys_p, user_p, **options)
         finally:
             metrics = getattr(self.llm, "last_call_metrics", None)
             if isinstance(metrics, dict) and metrics:
                 self.board.observe_counts(f"llm_stage:{stage}", **metrics)
+                if stage == "investigate":
+                    # A cancelled retry cannot produce a completed investigation report.
+                    self.board.observe_counts("investigations", **{
+                        k: metrics[k] for k in _USAGE_FIELDS if metrics.get(k) is not None
+                    })
             else:
                 self.board.observe_counts(f"llm_stage:{stage}", logical_calls=1, wall_sec=time.monotonic() - start)
 
@@ -303,16 +311,21 @@ class ParallelNestedWorkflowRunner:
         self,
         req: PatchRequest,
         ortho_info: Dict[str, Any],
+        source_dir: Optional[pathlib.Path] = None,
+        *, source_commit: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """Run all fast 0-GPU workflow preflight gates (returns `(ok, detailed_error_for_self_repair)`)."""
-        if self.evolver is not None and req.all_edits():
-            dead_err = self.evolver.check_dead_symbol_preflight(req.all_edits())
+        current = self.board.current_commit
+        if self.evolver is not None and req.all_edits() and source_commit in (None, current):
+            dead_err = self.evolver.check_dead_symbol_preflight(req.all_edits(), current_commit=current)
             if dead_err:
                 return False, dead_err
 
+        if source_dir is None:
+            source_dir = published_source_dir(self.engine_dir, self.board.run_dir, self.board.current_commit)
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
             req,
-            self.engine_dir,
+            source_dir,
             cli_schema=self.board.cli_schema,
             weight_resident_only=self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
@@ -322,7 +335,7 @@ class ParallelNestedWorkflowRunner:
             extra_snip = ""
             if "not found verbatim" in acl_err and req.all_edits():
                 e0 = req.all_edits()[0]
-                snips = inspect_source_spans(self.engine_dir, [{"file": e0.file_path, "symbol": e0.symbol_name}], max_total_chars=8000)
+                snips = inspect_source_spans(source_dir, [{"file": e0.file_path, "symbol": e0.symbol_name}], max_total_chars=8000)
                 if snips:
                     extra_snip = f"\nExact verbatim current source for `{e0.file_path}`:\n{json.dumps(snips, ensure_ascii=False, indent=2)}"
             return False, f"CPU Preflight blocked (warm GPU preserved): {acl_err}{extra_snip}"
@@ -336,7 +349,7 @@ class ParallelNestedWorkflowRunner:
         hot_active = bool(getattr(eng, "_hook_supported", True) or getattr(eng, "_vllm_control_enabled", False))
         cls_res = classify_engine_modification(
             req,
-            self.engine_dir,
+            source_dir,
             engine_kind=str(getattr(eng, "engine_kind", "sglang") or "sglang"),
             candidate_sources=cand_sources,
             runtime_context=self.board.runtime_context,
@@ -390,6 +403,7 @@ class ParallelNestedWorkflowRunner:
         start = time.monotonic()
         outcome = ""
         self.board.observe_counts("agent_rounds", started=1)
+        self.board.observe_counts(f"agent:{self.agent_id}", started=1)
 
         try:
             # =================================================================
@@ -412,7 +426,9 @@ class ParallelNestedWorkflowRunner:
                 hot_plugged=self.hot_plugged,
             )
 
-            digest = self._get_or_refresh_digest(str(snap.get("current_commit") or "HEAD"))
+            commit = snap["current_commit"]
+            source_dir = published_source_dir(self.engine_dir, self.board.run_dir, commit)
+            digest = self._get_or_refresh_digest(commit)
             eng = self.scheduler.engine
             acc_prof = getattr(eng, "accelerator_profile", {}) or {}
             wl_diags = compute_workload_vs_launch_diagnostics(
@@ -437,7 +453,7 @@ class ParallelNestedWorkflowRunner:
             for sf in seed_files[:2]:
                 if not any(t["file"] == sf for t in premount_targets):
                     premount_targets.append({"file": sf, "symbol": ""})
-            premounted_hot_sources = inspect_source_spans(self.engine_dir, premount_targets[:3], max_total_chars=12000, max_per_item=4500)
+            premounted_hot_sources = inspect_source_spans(source_dir, premount_targets[:3], max_total_chars=12000, max_per_item=4500)
 
             # Auto-trigger Stagnation Doctor (`self_heal.py`) if >=4 consecutive GPU non-adopts!
             if self.consecutive_gpu_non_adopt >= 4:
@@ -496,6 +512,7 @@ class ParallelNestedWorkflowRunner:
                     self.agent_id,
                     self.role,
                     agent_mode=self.agent_mode,
+                    current_commit=commit,
                     ready_q_depth=int(gl_live.get("ready_queue_depth") or 0),
                     no_ready_streak_sec=float(sched_live.get("no_ready_streak_sec") or 0.0),
                 )
@@ -572,7 +589,7 @@ class ParallelNestedWorkflowRunner:
             micro_probe = queued_probe_callback(self.scheduler, self.board, self.agent_id, self.role, snap, stop_ev)
 
             toolbox = InvestigationToolbox(
-                engine_dir=self.engine_dir,
+                engine_dir=source_dir,
                 runtime_snapshot={
                     "accepted_launch": snap.get("current_launch"),
                     "stage_waterfall": snap.get("stage_waterfall"),
@@ -712,7 +729,7 @@ class ParallelNestedWorkflowRunner:
                     if not any(t["file"] == sf for t in req_targets_f):
                         req_targets_f.append({"file": sf, "symbol": ""})
                 editable_sources = inspect_source_spans(
-                    self.engine_dir,
+                    source_dir,
                     req_targets_f[:4],
                     max_total_chars=int(wf_cfg["source_window_total"]),
                     max_per_item=int(wf_cfg["source_window_per_item"]),
@@ -820,7 +837,7 @@ class ParallelNestedWorkflowRunner:
                         req_targets.append({"file": sf, "symbol": ""})
 
                 editable_sources = inspect_source_spans(
-                    self.engine_dir,
+                    source_dir,
                     req_targets[:5],
                     max_total_chars=int(wf_cfg["source_window_total"]),
                     max_per_item=int(wf_cfg["source_window_per_item"]),
@@ -910,7 +927,7 @@ class ParallelNestedWorkflowRunner:
                     )
                     return
 
-                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info)
+                ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info, source_dir, source_commit=commit)
                 if ok_cpu:
                     if repair_idx:
                         self.board.observe_counts("agent_rounds", repaired=1)
@@ -978,25 +995,16 @@ class ParallelNestedWorkflowRunner:
             )
             fut = self.scheduler.submit(req)
             self.board.observe_counts("agent_rounds", submitted=1)
-            # Observation timeouts must not abandon an executing GPU request and submit a competing one.
-            while True:
-                try:
-                    rec: AttemptRecord = fut.result(timeout=5.0)
-                    outcome = "decided"
-                    break
-                except concurrent.futures.TimeoutError:
-                    if stop_ev.is_set() and fut.cancel():
-                        return
+            rec: Optional[AttemptRecord] = wait_for_submission(fut, stop_ev.is_set)
+            if rec is None:
+                return
+            outcome = "decided"
 
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
             tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
-            is_transient_rej = (not rec.accepted) and any(
-                t in rec.reject_reason
-                for t in ("Cold-restart rate gate", "Connection refused", "timed out", "unrecognized arguments: ----")
-            )
 
             if rec.accepted:
                 self.consecutive_gpu_non_adopt = 0
@@ -1030,7 +1038,7 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
             else:
-                if rec.apply_mode != "precheck_reject" and not is_transient_rej:
+                if rec.seq_id in self.board.gpu_rejections:
                     self.consecutive_gpu_non_adopt += 1
                     self.task_notes.record_round_outcome(
                         round_num=rec.seq_id,

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,8 +12,10 @@ from redrsi_serve import device_observer
 from redrsi_serve.board import CudaExtensionSpec, PatchRequest, SharedOptimizationBoard, compare_reports
 from redrsi_serve.device_observer import DeviceTimeline, runtime_span, timed_cleanup
 from redrsi_serve.engine import ResidentSGLangEngine
+from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
 from redrsi_serve.runtime.workspace import EngineWorkspaceMixin
+from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 from tests._support import fast_scheduler, make_board, temp_dir
 
 
@@ -44,12 +47,12 @@ class MeasurementLifecycleTests(_MeasurementCase):
     def metrics(self):
         return json.loads(self.board.board_file.read_text())["micro_metrics"]
 
-    def test_cpu_and_gpu_outcomes_do_not_redefine_legacy_stopping(self):
+    def test_cpu_and_runtime_failures_preserve_ledger_without_triggering_convergence(self):
         for name in ("precheck_reject", "compile_reject", "runtime_error"):
             self.board.record_attempt(request(name), accepted=False, apply_mode=name)
         old = self.board.full_dict()
-        self.assertEqual((old["rejected_count"], old["consecutive_gpu_no_gain"]), (3, 2))
-        self.assertEqual(old["status"], "stopped_converged")
+        self.assertEqual((old["rejected_count"], old["consecutive_gpu_no_gain"]), (3, 0))
+        self.assertEqual(old["status"], "running")
         self.assertNotIn("micro_metrics", old)
         self.assertNotIn("micro_metrics", self.board.snapshot_for_agent("schedule"))
         self.assertEqual(self.metrics()["candidate_terminals"], {
@@ -61,7 +64,8 @@ class MeasurementLifecycleTests(_MeasurementCase):
             self.board.record_attempt(request(str(i)), accepted=False, apply_mode="precheck_reject")
         resumed = SharedOptimizationBoard(self.root, "model", "cpu", 1)
         self.assertTrue(resumed.restore_from_existing())
-        self.assertEqual(resumed.full_dict()["rejected_count"], 30)
+        self.assertEqual(resumed.full_dict()["rejected_count"], 32)
+        self.assertEqual(len(resumed.full_dict()["rejected_recent"]), 30)
         self.assertEqual(self.metrics()["candidate_terminals"], {"precheck_rejected": 32})
 
     def test_cancelled_and_compiler_exception_never_become_gate_rejects(self):
@@ -107,6 +111,24 @@ class MeasurementLifecycleTests(_MeasurementCase):
         entry = json.loads((self.root / "attempts.jsonl").read_text())
         self.assertEqual(entry["measurement_terminal"], "full_slo_rejected")
         self.assertEqual(self.board.full_dict()["rejected_count"], 1)
+
+    def test_dispatch_finishing_during_shutdown_still_records_service_time(self):
+        engine = self.engine()
+        scheduler = self.make_scheduler(engine)
+
+        def final_batch():
+            scheduler.stop(wait=False)
+            return {"latency_ms": 99.7, "output_tok_s": 1003, "error_rate": 0}
+
+        engine._run_speed_once.side_effect = final_batch
+        with patch("redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene",
+                   return_value=(True, "", {})):
+            rec = self.submit_launch(scheduler, "last")
+        self.assertEqual(rec.after_ms, 99.7)
+        events = map(json.loads, (self.root / "scheduler_events.jsonl").read_text().splitlines())
+        dispatch = [e for e in events if e.get("req_id") == "last" and e["event"] != "enqueued"]
+        self.assertEqual([e["event"] for e in dispatch], ["started", "finished"])
+        self.assertGreater(dispatch[-1]["service_sec"], 0)
 
     def engine(self):
         engine = ResidentSGLangEngine.__new__(ResidentSGLangEngine)
@@ -345,3 +367,87 @@ class GPUAndGateTests(unittest.TestCase):
         self.assertTrue(compare_reports(ref, trial, limits)["passed"])
         trial["checks"] = {"terminal_balance": False}
         self.assertFalse(compare_reports(ref, trial, limits)["passed"])
+
+
+class OutcomeClassificationTests(_MeasurementCase):
+    """Only measured decisions may influence GPU rejection and stagnation counters."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine = SimpleNamespace(engine_kind="sglang", engine_dir=self.root, gpu_count=1,
+                                      decode_host="", env_overrides={}, apply_verify_and_commit_or_revert=Mock(),
+                                      precompile_cuda_extension_on_cpu=Mock(return_value=(False, "compiler diagnostic")))
+        self.evolver = WorkflowAndFleetEvolver(self.root)
+        self.scheduler = self.make_scheduler(self.engine, evolver=self.evolver)
+        acl = patch("redrsi_serve.scheduler_and_agents.verify_role_write_acl_and_hygiene", return_value=(True, "", {}))
+        acl.start()
+        self.addCleanup(acl.stop)
+
+    def test_cpu_compiler_cannot_stop_a_run_without_dispatching_a_gpu_trial(self):
+        for i in range(2):
+            req = request(i, cuda_extension=CudaExtensionSpec("test", str(i)))
+            self.assertEqual(self.scheduler.submit(req).result(3).apply_mode, "compile_reject")
+        self.engine.apply_verify_and_commit_or_revert.assert_not_called()
+        self.assertEqual(len(self.board.rejected_ledger), 2)
+        self.assertFalse(self.board.should_stop()[0])
+        self.assertEqual(self.board.agent_live["agent"].get("gpu_evals", 0), 0)
+
+    def test_runtime_failure_must_not_teach_a_dead_symbol_or_trigger_retirement(self):
+        self.engine.apply_verify_and_commit_or_revert.return_value = dict(
+            accepted=False, apply_mode="hot_sched", measurement_terminal="runtime_failed",
+            gpu_eval_sec=1, reject_reason="backend failure", eval_telemetry={"rebound_call_counts": {"target": 0}})
+        rec = self.submit_launch(self.scheduler, 1)
+        self.assertEqual(rec.reject_reason, "backend failure")
+        self.assertFalse(self.evolver.dead_symbols)
+        self.assertEqual(self.evolver.agent_stats.get("agent", {}).get("consecutive_rejects", 0), 0)
+        self.assertEqual(self.board.agent_live["agent"].get("consecutive_rejects", 0), 0)
+
+    def test_transport_failure_does_not_teach_a_source_deletion_rule(self):
+        self.engine.apply_verify_and_commit_or_revert.return_value = dict(
+            accepted=False, apply_mode="hot_code", measurement_terminal="apply_failed",
+            reject_reason="Hot code swap failed: Missing rank receipts")
+        before = list(self.evolver.evolved_guardrails)
+        rec = self.submit_launch(self.scheduler, 1)
+        self.assertIn("Missing rank receipts", rec.reject_reason)
+        self.assertEqual(self.evolver.evolved_guardrails, before)
+
+    def test_only_formal_performance_rejections_advance_convergence(self):
+        for i, terminal in enumerate(("performance_rejected", "accuracy_rejected", "wave_rejected",
+                                      "full_slo_rejected", "apply_failed", "commit_failed", "interrupted")):
+            self.board.record_attempt(request(i), accepted=False, apply_mode="hot_code",
+                                      measurement_terminal=terminal, gpu_eval_sec=1, reject_reason="same text")
+        self.assertEqual(self.board.consecutive_gpu_no_gain, 1)
+        self.assertEqual(self.board.agent_live["agent"]["gpu_evals"], 4)
+        self.assertFalse(self.board.should_stop()[0])
+        self.board.record_attempt(request(7), accepted=False, apply_mode="hot_code",
+                                  measurement_terminal="performance_rejected", gpu_eval_sec=1)
+        self.assertEqual(self.board.status, "stopped_converged")
+
+    def test_replay_and_evolution_telemetry_count_verdicts_outside_the_display_window(self):
+        for i, terminal in enumerate(("performance_rejected", "fast_probe_rejected", "runtime_failed")):
+            self.board.record_attempt(request(i), accepted=False, apply_mode="hot_sched",
+                                      measurement_terminal=terminal, gpu_eval_sec=0.01 if i == 1 else 5)
+        for i in range(31):
+            self.board.record_attempt(request(i + 3), accepted=False, apply_mode="compile_reject")
+        self.scheduler.board = SharedOptimizationBoard(self.root, "model", "cpu", 1)
+        self.assertTrue(self.scheduler.board.restore_from_existing())
+        self.scheduler._append_evolution_telemetry_row()
+        row = json.loads((self.root / "evolution_telemetry.jsonl").read_text())
+        self.assertEqual((row["total_gpu_trials"], row["zero_gain_gpu_trials"], row["tier_counts"]["hot_fast"]),
+                         (2, 1, 2))
+
+    def test_compile_failure_does_not_advance_agent_stagnation_doctor(self):
+        llm = Mock()
+        llm.chat_json_with_stats.side_effect = [({"action": "insufficient_evidence"}, 0, 0),
+                                                ({"summary": "analysis"}, 0, 0), ({"summary": "edit"}, 0, 0)]
+        runner = ParallelNestedWorkflowRunner(
+            agent_id="agent", role="schedule", mission="test", llm=llm, board=self.board,
+            scheduler=self.scheduler, engine_dir=self.root,
+            repo_root=Path(__file__).resolve().parents[2], task_notes=ThreadSafeTaskNotes(self.root))
+        req = request(1, cuda_extension=CudaExtensionSpec("test", "x"))
+        with patch.object(runner, "_get_or_refresh_digest", return_value={}), \
+                patch.object(runner, "_parse_proposal_to_patch_request", return_value=(req, [])), \
+                patch.object(runner, "_validate_candidate_on_cpu", return_value=(True, "")):
+            runner.run_one_workflow_round(threading.Event())
+        self.assertIn("compiler diagnostic", runner.last_feedback)
+        self.assertEqual(runner.consecutive_gpu_non_adopt, 0)
