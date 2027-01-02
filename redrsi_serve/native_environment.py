@@ -6,9 +6,18 @@ builder. It changes dependency resolution, not model settings or arithmetic.
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
+import os
 import pathlib
+import socket
+import struct
 from typing import Dict, Iterable, List, Mapping, Optional
+
+
+_SOCKET_IFNAME_KEYS = ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME")
+# Virtual/bridge devices must not be picked for collective communication.
+_VIRTUAL_IFNAME_PREFIXES = ("docker", "veth", "virbr", "br-", "cni", "flannel", "tun", "tap")
 
 
 _ASCEND_ENV_PREFIXES = (
@@ -75,6 +84,65 @@ def merge_paths(*values: Optional[str]) -> str:
             if part and part not in parts:
                 parts.append(part)
     return ":".join(parts)
+
+
+def _addressed_ifnames() -> Dict[str, str]:
+    """Map UP, non-virtual, non-loopback interface names to their IPv4 address.
+
+    Order prefers bonded cluster interfaces, then physical interfaces alphabetically.
+    Linux SIOCGIFADDR is used directly because CPython does not expose
+    `socket.SIOCGIFADDR` on all builds.
+    """
+    try:
+        names = [name for name in os.listdir("/sys/class/net") if name != "lo"]
+    except OSError:
+        return {}
+    ordered = sorted(names, key=lambda name: (not name.startswith("bond"), name))
+    sio_cgifaddr = 0x8915
+    addrs: Dict[str, str] = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for name in ordered:
+            if name.startswith(_VIRTUAL_IFNAME_PREFIXES):
+                continue
+            try:
+                state = pathlib.Path(f"/sys/class/net/{name}/operstate").read_text().strip()
+            except OSError:
+                state = "unknown"
+            if state == "down":
+                continue
+            try:
+                ifreq = fcntl.ioctl(
+                    sock.fileno(),
+                    sio_cgifaddr,
+                    struct.pack("16s24s", name.encode("ascii")[:15], b"\0" * 24),
+                )
+            except OSError:
+                continue
+            if any(ifreq[20:24]):
+                addrs[name] = socket.inet_ntoa(ifreq[20:24])
+    return addrs
+
+
+def _detect_ppu_socket_ifname(preferred_ips: Iterable[str]) -> Optional[str]:
+    """Two-round detection of the socket interface for PPU collective libraries.
+
+    Round 1: the interface carrying one of the business IPs (POD_IP, VLLM_HOST_IP,
+             HCCL_IF_IP) — this is the address collectives must bind to.
+    Round 2: the first UP non-virtual interface carrying an IPv4 address.
+    Returns None if neither round finds a candidate; the caller must then ask
+    the user to specify the interface explicitly.
+    """
+    addrs = _addressed_ifnames()
+    if not addrs:
+        return None
+    for ip in preferred_ips:
+        ip = (ip or "").strip()
+        if not ip:
+            continue
+        for name, addr in addrs.items():
+            if addr == ip:
+                return name
+    return next(iter(addrs))
 
 
 def _read_pid1_environment() -> Dict[str, str]:
@@ -183,7 +251,24 @@ def native_environment(
         result.setdefault("VLLM_HOST_IP", pod_ip)
         result.setdefault("HCCL_IF_IP", pod_ip)
 
-    if pathlib.Path("/sys/class/net/eth0").exists():
+    if ppu_present and not ascend_present:
+        # Explicit socket ifname(s) always win: leave the choice entirely to the user.
+        if not any(result.get(key) for key in _SOCKET_IFNAME_KEYS) and pathlib.Path(
+            "/sys/class/net"
+        ).is_dir():
+            ppu_ifname = _detect_ppu_socket_ifname(
+                (pod_ip, result.get("VLLM_HOST_IP", ""), result.get("HCCL_IF_IP", ""))
+            )
+            if ppu_ifname is None:
+                raise RuntimeError(
+                    "PPU socket interface could not be auto-detected: no UP physical/bonded "
+                    "interface with an IPv4 address was found. Specify one explicitly via "
+                    "GLOO_SOCKET_IFNAME / HCCL_SOCKET_IFNAME / TP_SOCKET_IFNAME "
+                    "(for example with --engine-env-json)."
+                )
+            for net_key in _SOCKET_IFNAME_KEYS:
+                result.setdefault(net_key, ppu_ifname)
+    elif pathlib.Path("/sys/class/net/eth0").exists():
         for net_key in ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME"):
             result.setdefault(net_key, "eth0")
 
