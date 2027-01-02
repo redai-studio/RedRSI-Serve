@@ -86,6 +86,12 @@ def _detect_engine_state(
     elif accel_vendor == "kunlun":
         # Kunlunxin P800 runs SGLang (`sglang-kunlun` over `torch_xmlir` + `BKCL`).
         recommended = "sglang"
+    elif (
+        accel_vendor == "ascend"
+        and pkgs.get("sglang")
+        and not (pkgs.get("vllm") or pkgs.get("vllm_ascend"))
+    ):
+        recommended = "sglang"
     elif accel_vendor == "ascend" or pkgs.get("vllm_ascend"):
         recommended = "vllm"
     elif pkgs.get("sglang"):
@@ -318,7 +324,7 @@ def _build_recommended_commands(
         if accel_vendor == "ascend"
         else ("ppu" if accel_vendor == "ppu" else ("kunlun" if accel_vendor == "kunlun" else eng_arg))
     )
-    return {
+    commands = {
         "preflight_tests": "PYTHONPATH=. python3 -m unittest discover -s tests",
         "zero_gpu_demo": "./redrsi-serve demo --once",
         "prepare_hotswap_engine": f"./redrsi-serve prepare-engine --backend {prep_backend}",
@@ -334,6 +340,11 @@ def _build_recommended_commands(
             f"--model-path {model_arg} --output-json runs/ablation_result.json"
         ),
     }
+    # No packaged SGLang Ascend hot-swap backend or ablation scenario yet.
+    if accel_vendor == "ascend" and eng_arg == "sglang":
+        commands["prepare_hotswap_engine"] = ""
+        commands["ablation_3way"] = ""
+    return commands
 
 
 def collect_doctor_report(
@@ -399,7 +410,16 @@ def collect_doctor_report(
         py_ok and has_accel and engine_state["ready"] and api_ok and not lock_info["held"]
     )
     ready_live_rsi = base_live_ok and bool(model_info["valid"])
-    ready_ablation = py_ok and has_accel and engine_state["ready"] and not lock_info["held"]
+    commands = _build_recommended_commands(
+        model_info, engine_state["recommended_engine_kind"], accel_vendor
+    )
+    ready_ablation = (
+        py_ok
+        and has_accel
+        and engine_state["ready"]
+        and not lock_info["held"]
+        and bool(commands["ablation_3way"])
+    )
 
     missing_for_live_rsi = _compute_missing_requirements(
         py_ok=py_ok,
@@ -450,9 +470,7 @@ def collect_doctor_report(
         },
         "recommended_mode": recommended_mode,
         "missing_for_live_rsi": missing_for_live_rsi,
-        "recommended_commands": _build_recommended_commands(
-            model_info, engine_state["recommended_engine_kind"], accel_vendor
-        ),
+        "recommended_commands": commands,
     }
 
 
