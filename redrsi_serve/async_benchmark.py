@@ -7,7 +7,7 @@ import collections
 import contextlib
 import json
 import time
-from typing import Any, Counter, Dict, List, Sequence, Tuple
+from typing import Any, Counter, Dict, List, Optional, Sequence, Tuple
 
 
 async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
@@ -102,6 +102,21 @@ def _build_inference_request(
     }
 
 
+def _prefix_cache_counts(engine_kind: str, metadata: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    """Return comparable (prompt, cached) counters, preserving an explicit zero."""
+    prompt = metadata.get("prompt_tokens")
+    if engine_kind == "sglang":
+        cached = metadata.get("cached_tokens")
+    else:
+        details = metadata.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(prompt) is not int or type(cached) is not int:
+        return None
+    if prompt <= 0 or not 0 <= cached <= prompt:
+        return None
+    return prompt, cached
+
+
 async def run_requests(
     inputs: Sequence[Any],
     concurrency: int,
@@ -112,14 +127,19 @@ async def run_requests(
     host: str = "127.0.0.1",
     timeout: float = 600,
 ) -> Tuple[List[Tuple[int, float, bool]], float, Dict[str, Any]]:
-    """Dispatch deterministic fixed-length generation requests under bounded concurrency."""
+    """Dispatch deterministic fixed-length generation requests under bounded concurrency.
+
+    prefix_cache.hit_rate is token-weighted over reported_requests only.
+    Check coverage against dispatched_requests before claiming a cold run.
+    """
     semaphore = asyncio.Semaphore(max(1, concurrency))
     active = 0
     peak = 0
     errors: Counter[str] = collections.Counter()
+    cache_reports = prompt_tokens = cached_tokens = 0
 
     async def send_one(item: Any) -> Tuple[int, float, bool]:
-        nonlocal active, peak
+        nonlocal active, peak, cache_reports, prompt_tokens, cached_tokens
         if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
             prompt_ids, req_out_len = item
         else:
@@ -136,9 +156,16 @@ async def run_requests(
                 response = await post_json(host, port, path, payload, timeout=timeout)
                 metadata = response.get("meta_info" if engine_kind == "sglang" else "usage") or {}
                 tokens = int(metadata.get("completion_tokens") or 0)
+                latency_ms = (time.perf_counter() - started) * 1000.0
                 if tokens != req_out_len:
                     errors["incomplete_output"] += 1
-                return tokens, (time.perf_counter() - started) * 1000.0, tokens == req_out_len
+                else:
+                    counts = _prefix_cache_counts(engine_kind, metadata)
+                    if counts is not None:
+                        cache_reports += 1
+                        prompt_tokens += counts[0]
+                        cached_tokens += counts[1]
+                return tokens, latency_ms, tokens == req_out_len
             except Exception as exc:
                 errors[type(exc).__name__] += 1
                 return 0, (time.perf_counter() - started) * 1000.0, False
@@ -154,6 +181,12 @@ async def run_requests(
         "dispatched_requests": len(inputs),
         "error_types": dict(errors),
         "concurrency_limit": concurrency,
+        "prefix_cache": {
+            "reported_requests": cache_reports,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "hit_rate": cached_tokens / prompt_tokens if prompt_tokens else None,
+        },
     }
     return list(rows), elapsed, telemetry
 
